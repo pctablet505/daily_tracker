@@ -89,6 +89,20 @@ final class HabitActions {
     );
   }
 
+  /// Saves [text] only when the stored note still equals [expectedNote], so an
+  /// older box left behind never overwrites a newer note saved elsewhere.
+  Future<bool> logNoteIfUnchanged(
+    Habit h,
+    DayKey day,
+    String text, {
+    required String? expectedNote,
+  }) => repo.updateEntryIfNoteMatches(
+    h.id,
+    day,
+    expectedNote: expectedNote,
+    build: (existing) => noteEntry(h, day, text, _now(), existing: existing),
+  );
+
   /// Copies the picked photo into the app's folder, then records it. If
   /// recording fails the copy is removed again.
   Future<void> logPhoto(Habit h, DayKey day, String sourcePath) async {

@@ -295,7 +295,7 @@ class _NoteSheet extends StatefulWidget {
 
 class _NoteSheetState extends State<_NoteSheet> {
   late final controller = TextEditingController(text: widget.current ?? '');
-  late String _kept = widget.current ?? '';
+  late String _kept = (widget.current ?? '').trim();
   late final AppLifecycleListener _away;
 
   @override
@@ -303,11 +303,13 @@ class _NoteSheetState extends State<_NoteSheet> {
     super.initState();
     _away = AppLifecycleListener(
       onHide: () {
-        final text = controller.text;
-        // Only "Save note" may take something away from a note that was saved.
-        final more = text.contains(widget.current ?? '');
-        if (text.trim().isEmpty || text == _kept || !more) return;
-        widget.onLeave?.call(_kept = text);
+        final text = controller.text.trim();
+        // Clearing a saved note still requires an explicit tap; any non-empty
+        // edit (including fixing a typo in the middle) is handed to onLeave
+        // where compare-and-swap guards against overwriting newer edits.
+        if (text.isEmpty || text == _kept) return;
+        _kept = text;
+        widget.onLeave?.call(text);
       },
     );
   }

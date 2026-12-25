@@ -66,18 +66,26 @@ Future<void> main() async {
 @pragma('vm:entry-point')
 Future<void> homeBox(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  final prefs = await SharedPreferences.getInstance();
+  final parsedDay = args.length >= 2 ? DayKey.tryParse(args[1]) : null;
+  if (await isHomeBoxLocked(prefs) || parsedDay == null) {
+    await SystemNavigator.pop();
+    return;
+  }
   final db = await openAppDatabase(
     databaseFactory,
     p.join(await getDatabasesPath(), databaseFileName),
     // Closing the connection the open app shares would break the app.
     singleInstance: false,
   );
+  var closed = false;
   Future<void> close() async {
+    if (closed) return;
+    closed = true;
     await db.close();
     await SystemNavigator.pop();
   }
 
-  final prefs = await SharedPreferences.getInstance();
   final container = ProviderContainer(
     overrides: [
       databaseProvider.overrideWithValue(db),
@@ -99,7 +107,7 @@ Future<void> homeBox(List<String> args) async {
       container: container,
       child: HomeBoxApp(
         habitId: args[0].isEmpty ? null : args[0],
-        day: DayKey.parse(args[1]),
+        day: parsedDay,
         close: close,
       ),
     ),

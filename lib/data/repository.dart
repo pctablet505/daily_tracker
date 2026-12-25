@@ -317,6 +317,51 @@ final class HabitRepository {
     return replaced;
   }
 
+  /// Updates the entry for [habitId] on [day] via [build] only when the stored
+  /// note still equals [expectedNote] (after trimming; null for no note). Runs
+  /// in one transaction so a stale editor left in the background never
+  /// overwrites a newer note saved elsewhere. Returns whether a write ran.
+  Future<bool> updateEntryIfNoteMatches(
+    String habitId,
+    DayKey day, {
+    required String? expectedNote,
+    required Entry? Function(Entry? existing) build,
+  }) async {
+    String? norm(String? s) {
+      final t = s?.trim();
+      return t == null || t.isEmpty ? null : t;
+    }
+
+    final expected = norm(expectedNote);
+    final wrote = await _db.transaction((txn) async {
+      final old = await txn.query(
+        'entries',
+        where: 'habitId = ? AND day = ?',
+        whereArgs: [habitId, day.toString()],
+      );
+      final existing = old.isEmpty ? null : Entry.fromRow(old.single);
+      if (norm(existing?.note) != expected) return false;
+      final next = build(existing);
+      if (next == null) {
+        if (existing == null) return false;
+        await txn.delete(
+          'entries',
+          where: 'habitId = ? AND day = ?',
+          whereArgs: [habitId, day.toString()],
+        );
+      } else {
+        await txn.insert(
+          'entries',
+          next.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      return true;
+    });
+    if (wrote) _changed();
+    return wrote;
+  }
+
   /// Removes the entry and returns it, or null when there was none.
   Future<Entry?> clearEntry(String habitId, DayKey day) async {
     final removed = await _db.transaction((txn) async {

@@ -2,9 +2,14 @@ package com.dailytracker.daily_tracker
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.android.FlutterActivityLaunchConfigs.BackgroundMode
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
 import java.time.LocalDate
 
 /**
@@ -15,42 +20,131 @@ class HomeBoxActivity : FlutterActivity() {
   /** Android stopped the app while this window was open, and now brings the window back. */
   private var again = false
 
-  /** It is out of sight, or was: the app may have saved something newer for this habit since. */
-  private var left = false
+  private val router = HomeBoxRouter()
+  private var channel: MethodChannel? = null
+  private var lockListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     again = savedInstanceState != null
+    val locked = HomeDay.isLocked(this)
+    syncSecureWindow(locked)
+    router.setInitial(targetFrom(intent))
     super.onCreate(savedInstanceState)
+    if (locked) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.drawSoon(this)
+      finish()
+      return
+    }
+    lockListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+      if (key == HomeDay.LOCK_SETTING && HomeDay.isLocked(this)) {
+        runOnUiThread { closeIfLocked() }
+      }
+    }.also {
+      getSharedPreferences(HomeDay.SETTINGS, MODE_PRIVATE)
+        .registerOnSharedPreferenceChangeListener(it)
+    }
+  }
+
+  override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+    super.configureFlutterEngine(flutterEngine)
+    channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).apply {
+      setMethodCallHandler { call, result ->
+        when (call.method) {
+          "ready" -> result.success(router.onDartReady()?.toMap())
+          else -> result.notImplemented()
+        }
+      }
+    }
+  }
+
+  override fun onStart() {
+    super.onStart()
+    closeIfLocked()
+  }
+
+  override fun onResume() {
+    super.onResume()
+    closeIfLocked()
   }
 
   override fun onStop() {
     super.onStop()
-    left = true
+    router.left = true
+    closeIfLocked()
+  }
+
+  override fun onDestroy() {
+    lockListener?.let {
+      getSharedPreferences(HomeDay.SETTINGS, MODE_PRIVATE)
+        .unregisterOnSharedPreferenceChangeListener(it)
+    }
+    lockListener = null
+    channel?.setMethodCallHandler(null)
+    channel = null
+    super.onDestroy()
   }
 
   override fun getDartEntrypointFunctionName() = "homeBox"
 
-  override fun getDartEntrypointArgs() = listOfNotNull(
-    intent.getStringExtra(EXTRA_HABIT),
-    intent.getStringExtra(EXTRA_DAY)?.let { HomeDay.ofTap(LocalDate.parse(it)).toString() },
-    if (again) "again" else null,
-  )
+  override fun getDartEntrypointArgs(): List<String> {
+    val habit = intent?.getStringExtra(EXTRA_HABIT)
+    val day = intent?.getStringExtra(EXTRA_DAY)?.let {
+      try {
+        HomeDay.ofTap(LocalDate.parse(it)).toString()
+      } catch (_: Exception) {
+        null
+      }
+    }
+    return listOfNotNull(
+      habit,
+      day,
+      if (again) "again" else null,
+    )
+  }
 
   override fun getBackgroundMode() = BackgroundMode.transparent
 
-  /** A line was tapped while a box was still open behind the home screen: a new one takes its place. */
+  /** A line was tapped while a box was still open: route cleanly without killing the activity. */
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
-    // A quick second tap on the same line, whose box is only just opening.
-    if (!left &&
-      intent.getStringExtra(EXTRA_HABIT) == this.intent.getStringExtra(EXTRA_HABIT) &&
-      intent.getStringExtra(EXTRA_DAY) == this.intent.getStringExtra(EXTRA_DAY)
-    ) return
-    finish()
-    startActivity(intent)
+    if (isFinishing || isDestroyed || closeIfLocked()) return
+    val incoming = targetFrom(intent) ?: return
+    when (router.onNewTarget(incoming, locked = HomeDay.isLocked(this))) {
+      NewIntentDecision.Ignore -> return
+      NewIntentDecision.CloseLocked -> {
+        closeIfLocked()
+        return
+      }
+      is NewIntentDecision.DeliverNow -> {
+        setIntent(intent)
+        channel?.invokeMethod("open", incoming.toMap())
+      }
+      is NewIntentDecision.QueueUntilReady -> {
+        setIntent(intent)
+      }
+    }
+  }
+
+  private fun syncSecureWindow(locked: Boolean) {
+    if (locked) {
+      window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    } else {
+      window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+  }
+
+  private fun closeIfLocked(): Boolean {
+    val locked = HomeDay.isLocked(this)
+    syncSecureWindow(locked)
+    if (locked && !isFinishing) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.drawSoon(this)
+      finish()
+    }
+    return locked
   }
 
   companion object {
+    const val CHANNEL = "daily_tracker/home_box"
     const val EXTRA_HABIT = "habit"
     const val EXTRA_DAY = "day"
 
@@ -62,5 +156,79 @@ class HomeBoxActivity : FlutterActivity() {
         .putExtra(EXTRA_HABIT, habit)
         .putExtra(EXTRA_DAY, day)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    internal fun targetFrom(intent: Intent?): BoxTarget? {
+      if (intent == null) return null
+      val habit = intent.getStringExtra(EXTRA_HABIT) ?: return null
+      val rawDay = intent.getStringExtra(EXTRA_DAY) ?: return null
+      val day = try {
+        HomeDay.ofTap(LocalDate.parse(rawDay)).toString()
+      } catch (_: Exception) {
+        return null
+      }
+      return BoxTarget(intent.action, habit, day)
+    }
+  }
+}
+
+/** Target opened in [HomeBoxActivity], normalized to the tap's resolved calendar day. */
+internal data class BoxTarget(
+  val action: String?,
+  val habit: String,
+  val day: String,
+) {
+  fun toMap(): Map<String, String> = mapOf("habit" to habit, "day" to day)
+}
+
+/** What [HomeBoxRouter.onNewTarget] asks [HomeBoxActivity] to do. */
+internal sealed interface NewIntentDecision {
+  data object Ignore : NewIntentDecision
+  data object CloseLocked : NewIntentDecision
+  data class DeliverNow(val target: BoxTarget) : NewIntentDecision
+  data class QueueUntilReady(val target: BoxTarget) : NewIntentDecision
+}
+
+/**
+ * Coordinates duplicate-tap suppression, lock checks, and MethodChannel delivery/queuing for
+ * [HomeBoxActivity.onNewIntent] without tearing down and restarting the activity.
+ */
+internal class HomeBoxRouter(initial: BoxTarget? = null) {
+  var current: BoxTarget? = initial
+    private set
+
+  /** It is out of sight, or was: the app may have saved something newer for this habit since. */
+  var left: Boolean = false
+
+  var dartReady: Boolean = false
+    private set
+
+  var pending: BoxTarget? = null
+    private set
+
+  fun setInitial(target: BoxTarget?) {
+    current = target
+  }
+
+  /** Called when Dart invokes `"ready"` on the MethodChannel; returns any queued target once. */
+  fun onDartReady(): BoxTarget? {
+    dartReady = true
+    val queued = pending
+    pending = null
+    return queued
+  }
+
+  fun onNewTarget(incoming: BoxTarget, locked: Boolean): NewIntentDecision {
+    if (locked) return NewIntentDecision.CloseLocked
+    // A quick second tap on the same line, whose box is only just opening or already open.
+    if (!left && incoming == current) return NewIntentDecision.Ignore
+    current = incoming
+    left = false
+    return if (dartReady) {
+      pending = null
+      NewIntentDecision.DeliverNow(incoming)
+    } else {
+      pending = incoming
+      NewIntentDecision.QueueUntilReady(incoming)
+    }
   }
 }

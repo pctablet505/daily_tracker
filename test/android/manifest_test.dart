@@ -84,6 +84,29 @@ void main() {
     expect(sameLine, contains('if (!left &&'));
   });
 
+  test('HomeBoxActivity enforces App Lock, FLAG_SECURE, and MethodChannel routing', () {
+    final box = File(
+      'android/app/src/main/kotlin/com/dailytracker/daily_tracker/HomeBoxActivity.kt',
+    ).readAsStringSync();
+    expect(box, contains('WindowManager.LayoutParams.FLAG_SECURE'));
+    expect(box, contains('HomeDay.isLocked(this)'));
+    final onNewIntent = box
+        .split('override fun onNewIntent(')
+        .last
+        .split('\n  private fun ')
+        .first;
+    expect(onNewIntent, isNot(contains('startActivity(')));
+    expect(onNewIntent, contains('invokeMethod("open"'));
+  });
+
+  test('HomeListReceiver enforces App Lock before launching HomeBoxActivity', () {
+    final list = File(
+      'android/app/src/main/kotlin/com/dailytracker/daily_tracker/HomeList.kt',
+    ).readAsStringSync();
+    final receiver = list.split('class HomeListReceiver').last;
+    expect(receiver, contains('HomeDay.isLocked(context)'));
+  });
+
   test('only the notification permission is asked for, not exact alarms', () {
     expect(manifest, contains('android.permission.POST_NOTIFICATIONS'));
     expect(manifest, isNot(contains('SCHEDULE_EXACT_ALARM')));

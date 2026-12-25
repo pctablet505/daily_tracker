@@ -51,7 +51,13 @@ object HomeList {
 
   private var shown: HomeDay? = null
   private var afterWrites: ScheduledFuture<*>? = null
-  private var afterTaps: ScheduledFuture<*>? = null
+  private val redrawScheduler = TickRedrawScheduler(
+    scheduleTask = { delayMs, task ->
+      val future = worker.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+      TickRedrawScheduler.Cancellable { future.cancel(false) }
+    },
+    delayMs = AFTER_TAPS,
+  )
 
   fun provider(context: Context) = ComponentName(context, HomeListReceiver::class.java)
 
@@ -82,8 +88,12 @@ object HomeList {
 
   /** Draws the list now, then calls [done]. */
   fun drawNow(context: Context, done: () -> Unit) = worker.execute {
-    draw(context)
-    done()
+    try {
+      draw(context)
+    } finally {
+      redrawScheduler.onDrawn()
+      done()
+    }
   }
 
   /** Something wrote to the database or the settings: draws once it pauses, if the list is different. */
@@ -109,23 +119,31 @@ object HomeList {
     now: ZonedDateTime = ZonedDateTime.now(),
     done: () -> Unit,
   ) = worker.execute {
+    var deferred = false
     try {
       val saved = HomeDay.ofTap(day, now) == day && HomeDay.setTick(context, habit, day, on)
       val upToDate = saved && day == LocalDate.now()
       val running = SystemClock.uptimeMillis() - Process.getStartUptimeMillis()
-      if (upToDate && running < JUST_STARTED) drawAfterTaps(context) else draw(context)
+      if (upToDate && running < JUST_STARTED) {
+        drawAfterTaps(context, done)
+        deferred = true
+      } else {
+        draw(context)
+      }
     } catch (e: Exception) {
       Log.e("HomeList", "A tap was not saved", e)
       draw(context) // Takes the tick off again.
     } finally {
-      done()
+      if (!deferred) {
+        redrawScheduler.onDrawn()
+        done()
+      }
     }
   }
 
-  private fun drawAfterTaps(context: Context) {
+  private fun drawAfterTaps(context: Context, done: () -> Unit) {
     shown = HomeDay.read(context, LocalDate.now()) // So that the write just made does not draw it.
-    afterTaps?.cancel(false)
-    afterTaps = worker.schedule({ draw(context) }, AFTER_TAPS, TimeUnit.MILLISECONDS)
+    redrawScheduler.defer(draw = { draw(context) }, done = done)
   }
 
   private fun draw(context: Context, ifChanged: Boolean = false) {
@@ -146,8 +164,8 @@ object HomeList {
     if (ifChanged && today == shown) return
     AppWidgetManager.getInstance(context).updateAppWidget(provider(context), views(context, today))
     shown = today
-    afterTaps?.cancel(false)
     drawAgainAtMidnight(context, today.day)
+    redrawScheduler.onDrawn()
   }
 
   /**
@@ -215,12 +233,16 @@ object HomeList {
     )
     setOnClickPendingIntent(
       R.id.slipped,
-      PendingIntent.getActivity(
-        context,
-        1,
-        HomeBoxActivity.intent(context, HomeBoxActivity.WHICH_SLIPPED, d.day.toString()),
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-      ),
+      if (d.locked) {
+        openApp(context)
+      } else {
+        PendingIntent.getActivity(
+          context,
+          1,
+          HomeBoxActivity.intent(context, HomeBoxActivity.WHICH_SLIPPED, d.day.toString()),
+          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+      },
     )
   }
 
@@ -258,25 +280,119 @@ object HomeList {
   )
 }
 
+/**
+ * Keeps a broadcast's `goAsync()` [PendingResult] open until the deferred widget redraw actually
+ * runs, so Android's cached-app freezer cannot freeze the process before the header count updates.
+ *
+ * When a second cold-start tap arrives while a redraw is waiting, the older tap's [done] finishes
+ * immediately (releasing its 10s broadcast budget) and the newer tap keeps the process alive until
+ * the coalesced redraw finishes. All calls run on the single-threaded [HomeList] worker.
+ */
+internal class TickRedrawScheduler(
+  private val scheduleTask: (delayMs: Long, task: () -> Unit) -> Cancellable,
+  private val delayMs: Long = 2000L,
+) {
+  fun interface Cancellable {
+    fun cancel()
+  }
+
+  private var pendingTask: Cancellable? = null
+  private var pendingDone: (() -> Unit)? = null
+
+  fun defer(draw: () -> Unit, done: () -> Unit) {
+    pendingTask?.cancel()
+    pendingTask = null
+    val previous = pendingDone
+    pendingDone = null
+    previous?.invoke()
+    pendingDone = done
+    var ran = false
+    var scheduled: Cancellable? = null
+    try {
+      scheduled = scheduleTask(delayMs) {
+        ran = true
+        if (pendingTask === scheduled) pendingTask = null
+        try {
+          draw()
+        } finally {
+          finishPending()
+        }
+      }
+      if (!ran) pendingTask = scheduled
+    } catch (e: Throwable) {
+      pendingTask = null
+      finishPending()
+      throw e
+    }
+  }
+
+  fun onDrawn() {
+    pendingTask?.cancel()
+    pendingTask = null
+    finishPending()
+  }
+
+  fun finishPending() {
+    val callback = pendingDone ?: return
+    pendingDone = null
+    callback()
+  }
+}
+
+/** What a tap or system broadcast to [HomeListReceiver] should do. */
+internal sealed interface ReceiverAction {
+  data class OpenBox(val habit: String, val day: String) : ReceiverAction
+  data class Tick(val habit: String, val day: LocalDate, val on: Boolean) : ReceiverAction
+  data object Redraw : ReceiverAction
+}
+
+internal fun decideReceiverAction(
+  locked: Boolean,
+  habit: String?,
+  day: String?,
+  hasCheckedExtra: Boolean,
+  checked: Boolean,
+): ReceiverAction {
+  if (locked) return ReceiverAction.Redraw
+  if (habit != null && day != null && !hasCheckedExtra) {
+    return ReceiverAction.OpenBox(habit, day)
+  }
+  if (habit != null && day != null) {
+    val parsed = try {
+      LocalDate.parse(day)
+    } catch (_: Exception) {
+      return ReceiverAction.Redraw
+    }
+    return ReceiverAction.Tick(habit, parsed, checked)
+  }
+  return ReceiverAction.Redraw
+}
+
 /** The system (placed, resized, phone restarted, clock or time zone changed), midnight, and taps. */
 @RequiresApi(Build.VERSION_CODES.S)
 class HomeListReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    val habit = intent.getStringExtra(HomeList.EXTRA_HABIT)
-    val day = intent.getStringExtra(HomeList.EXTRA_DAY)
-    val ticked = intent.hasExtra(RemoteViews.EXTRA_CHECKED)
-    if (habit != null && day != null && !ticked) {
-      // Android allows this for a tap on the home screen. The lines of a list share one kind of
-      // tap, and the tick boxes need theirs to arrive here.
-      context.startActivity(HomeBoxActivity.intent(context, habit, day))
-      return
-    }
-    val done = goAsync()
-    if (habit != null && day != null) {
-      val on = intent.getBooleanExtra(RemoteViews.EXTRA_CHECKED, false)
-      HomeList.tick(context, habit, LocalDate.parse(day), on, done = done::finish)
-    } else {
-      HomeList.drawNow(context, done::finish)
+    val action = decideReceiverAction(
+      locked = HomeDay.isLocked(context),
+      habit = intent.getStringExtra(HomeList.EXTRA_HABIT),
+      day = intent.getStringExtra(HomeList.EXTRA_DAY),
+      hasCheckedExtra = intent.hasExtra(RemoteViews.EXTRA_CHECKED),
+      checked = intent.getBooleanExtra(RemoteViews.EXTRA_CHECKED, false),
+    )
+    when (action) {
+      is ReceiverAction.OpenBox -> {
+        // Android allows this for a tap on the home screen. The lines of a list share one kind of
+        // tap, and the tick boxes need theirs to arrive here.
+        context.startActivity(HomeBoxActivity.intent(context, action.habit, action.day))
+      }
+      is ReceiverAction.Tick -> {
+        val done = goAsync()
+        HomeList.tick(context, action.habit, action.day, action.on, done = done::finish)
+      }
+      ReceiverAction.Redraw -> {
+        val done = goAsync()
+        HomeList.drawNow(context, done::finish)
+      }
     }
   }
 }
