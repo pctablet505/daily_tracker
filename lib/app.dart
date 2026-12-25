@@ -306,8 +306,10 @@ class _DailyTrackerAppState extends ConsumerState<DailyTrackerApp>
 
   void _onForeground() {
     ref.read(todayProvider.notifier).refresh();
-    // A notification button may have written to the database while the app was closed.
+    // A notification button or the home-screen list may have written to the
+    // database while the app was closed.
     ref.read(revisionProvider.notifier).bump();
+    ref.invalidate(homeListProvider);
     if (ref.read(settingsProvider).onboardingDone &&
         !ref.read(lockedProvider)) {
       unawaited(ref.read(actionsProvider).markSeen(ref.read(todayProvider)));

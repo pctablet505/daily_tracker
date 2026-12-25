@@ -24,7 +24,7 @@
 
     <application
         android:label="${appLabel}"
-        android:name="${applicationName}"
+        android:name=".TrackerApplication"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -66,6 +66,35 @@
         <receiver
             android:name="com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver"
             android:exported="false" />
+
+        <!-- The box of one habit, opened by its line in the home-screen list. Left out of the recent
+             apps: the line itself leads back to it. -->
+        <activity
+            android:name=".HomeBoxActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.box"
+            android:excludeFromRecents="true"
+            android:theme="@style/HomeBoxTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Today's habits on the phone's home screen. -->
+        <receiver
+            android:name=".HomeListReceiver"
+            android:enabled="@bool/home_list_supported"
+            android:exported="false"
+            android:label="@string/home_list_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/home_list_info" />
+        </receiver>
 
         <!-- Don't delete the meta-data below. Used by the Flutter tool to generate GeneratedPluginRegistrant. -->
         <meta-data

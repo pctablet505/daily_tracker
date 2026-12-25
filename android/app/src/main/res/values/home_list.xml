@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The list on the phone's home screen. -->
+<resources>
+    <string name="home_list_name">Today\'s habits</string>
+    <string name="home_list_description">See what is left today and tick it without opening the app</string>
+
+    <string name="home_list_slipped">I slipped</string>
+    <string name="home_list_sample_1">Exercise</string>
+    <string name="home_list_sample_2">Read for 20 minutes</string>
+    <string name="home_list_sample_3">Take vitamins</string>
+
+    <!-- Tick boxes in a home-screen list need Android 12: see values-v31. -->
+    <bool name="home_list_supported">false</bool>
+
+    <color name="home_card">#F7FAF8</color>
+    <color name="home_ink">#14201B</color>
+    <color name="home_muted">#4B5B53</color>
+    <color name="home_accent">#0B6B57</color>
+    <color name="home_on_accent">#FFFFFF</color>
+    <color name="home_ring">#7A8982</color>
+    <color name="home_line">#DCE2DC</color>
+
+    <style name="HomeListTick">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:background">?android:attr/selectableItemBackground</item>
+        <item name="android:button">@drawable/home_check</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:maxLines">2</item>
+        <item name="android:minHeight">54dp</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingTop">6dp</item>
+        <item name="android:paddingEnd">16dp</item>
+        <item name="android:paddingBottom">6dp</item>
+        <item name="android:textColor">@color/home_row_text</item>
+        <item name="android:textSize">17sp</item>
+    </style>
+
+    <!-- The box a line opens: see-through, and the home screen dims at once. -->
+    <style name="HomeBoxTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.54</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>

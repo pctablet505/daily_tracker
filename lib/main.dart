@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -9,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
 import 'app.dart';
+import 'core/day_key.dart';
 import 'data/database.dart';
 import 'data/repository.dart';
 import 'services/files.dart';
@@ -19,6 +21,7 @@ import 'services/photo_store.dart';
 import 'state/lock_controller.dart';
 import 'state/providers.dart';
 import 'state/restored_setup.dart';
+import 'ui/home_box.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -52,6 +55,53 @@ Future<void> main() async {
     UncontrolledProviderScope(
       container: container,
       child: const DailyTrackerApp(),
+    ),
+  );
+}
+
+/// Started instead of [main] by HomeBoxActivity, in a window of its own beside
+/// the app: a line of the home-screen list was tapped. [args] is the habit's id
+/// (empty for "I slipped") and the day the list showed, then `again` when
+/// Android had stopped the app behind the camera and now brings the window back.
+@pragma('vm:entry-point')
+Future<void> homeBox(List<String> args) async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final db = await openAppDatabase(
+    databaseFactory,
+    p.join(await getDatabasesPath(), databaseFileName),
+    // Closing the connection the open app shares would break the app.
+    singleInstance: false,
+  );
+  Future<void> close() async {
+    await db.close();
+    await SystemNavigator.pop();
+  }
+
+  final prefs = await SharedPreferences.getInstance();
+  final container = ProviderContainer(
+    overrides: [
+      databaseProvider.overrideWithValue(db),
+      sharedPrefsProvider.overrideWithValue(prefs),
+      photoStoreProvider.overrideWithValue(await openPhotoStore()),
+    ],
+  );
+  if (args.length > 2 &&
+      await recoverLostPhoto(
+        prefs,
+        lostPhoto: lostImagePickerPhoto,
+        repo: container.read(repositoryProvider),
+        actions: container.read(actionsProvider),
+      )) {
+    return close();
+  }
+  runApp(
+    UncontrolledProviderScope(
+      container: container,
+      child: HomeBoxApp(
+        habitId: args[0].isEmpty ? null : args[0],
+        day: DayKey.parse(args[1]),
+        close: close,
+      ),
     ),
   );
 }

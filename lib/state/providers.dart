@@ -9,6 +9,7 @@ import '../core/day_key.dart';
 import '../data/repository.dart';
 import '../data/stats.dart';
 import '../logic/today_view.dart';
+import '../services/home_list.dart';
 import '../services/lock.dart';
 import '../services/notifications.dart';
 import '../services/photo_store.dart';
@@ -191,6 +192,12 @@ final Provider<HabitActions> actionsProvider = Provider((ref) {
         ref.read(backupServiceProvider).photosInSafetyCopies(),
   );
 });
+
+/// Whether the list is on the home screen. It is put there and taken away
+/// outside the app, so it is asked again each time the app comes back.
+final homeListProvider = FutureProvider<HomeListState>(
+  (ref) => homeListState(),
+);
 
 /// Set in `main`; tests replace it with a fake.
 final reminderSchedulerProvider = Provider<ReminderScheduler>(

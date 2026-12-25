@@ -29,6 +29,61 @@ void main() {
     expect(manifest, contains('android.permission.RECEIVE_BOOT_COMPLETED'));
   });
 
+  group('the list on the home screen', () {
+    final receiver =
+        RegExp(
+          r'<receiver\s+android:name="\.HomeListReceiver".*?</receiver>',
+          dotAll: true,
+        ).firstMatch(manifest)?[0] ??
+        '';
+
+    test('is declared and told of a new clock or time zone', () {
+      for (final action in [
+        'android.appwidget.action.APPWIDGET_UPDATE',
+        'android.intent.action.TIMEZONE_CHANGED',
+        'android.intent.action.TIME_SET',
+      ]) {
+        expect(receiver, contains('"$action"'));
+      }
+    });
+
+    test('is off below Android 12, which cannot show tick boxes there', () {
+      String supported(String folder) =>
+          RegExp(r'<bool name="home_list_supported">(\w+)</bool>').firstMatch(
+            File('android/app/src/main/res/$folder/home_list.xml')
+                .readAsStringSync(),
+          )![1]!;
+      expect(receiver, contains('android:enabled="@bool/home_list_supported"'));
+      expect(supported('values'), 'false');
+      expect(supported('values-v31'), 'true');
+    });
+
+    // By hand: use the app, go home, `adb shell am kill com.dailytracker.daily_tracker`,
+    // tick a habit in the list, open the app. Without this line the page is blank.
+    test('cannot take the number Android finds the app\'s page by', () {
+      final start = File(
+        'android/app/src/main/kotlin/com/dailytracker/daily_tracker/TrackerApplication.kt',
+      ).readAsStringSync();
+      final taken = start.indexOf(
+        '= FlutterFragmentActivity.FRAGMENT_CONTAINER_ID',
+      );
+      expect(taken, isNonNegative);
+      expect(taken, lessThan(start.indexOf('override fun onCreate()')));
+    });
+  });
+
+  // By hand: tap a journal line in the list, type, press Home; write that note in
+  // the app and save; tap the line again. The box must show what the app saved.
+  test('a box that was left is not shown again with the text it had', () {
+    final box = File(
+      'android/app/src/main/kotlin/com/dailytracker/daily_tracker/HomeBoxActivity.kt',
+    ).readAsStringSync();
+    final onStop = box.split('override fun onStop()').last.split('}').first;
+    expect(onStop, contains('left = true'));
+    final sameLine = box.split('override fun onNewIntent(').last;
+    expect(sameLine, contains('if (!left &&'));
+  });
+
   test('only the notification permission is asked for, not exact alarms', () {
     expect(manifest, contains('android.permission.POST_NOTIFICATIONS'));
     expect(manifest, isNot(contains('SCHEDULE_EXACT_ALARM')));

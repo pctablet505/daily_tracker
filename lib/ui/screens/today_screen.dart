@@ -9,6 +9,7 @@ import '../../data/models.dart';
 import '../../data/stats.dart';
 import '../../logic/logging.dart';
 import '../../logic/today_view.dart';
+import '../../services/home_list.dart';
 import '../../services/photo_picker.dart';
 import '../../state/providers.dart';
 import '../../state/lock_controller.dart';
@@ -230,6 +231,14 @@ class _TodayScreenState extends ConsumerState<TodayScreen> {
   @override
   Widget build(BuildContext context) {
     ref.listen(todayViewProvider, _celebrateIfPerfect);
+    ref.listen(homeListProvider, (was, now) {
+      if (was?.value == HomeListState.absent &&
+          now.value == HomeListState.placed) {
+        _toast(
+          'Your list is on the home screen. Hold it there to move or resize it.',
+        );
+      }
+    });
     ref.listen(shownDayProvider, (_, _) {
       if (_stripWeek != null) setState(() => _stripWeek = null);
     });
@@ -385,6 +394,17 @@ class _TodayScreenState extends ConsumerState<TodayScreen> {
         : currentStreak(ledger, today, threshold: threshold);
     final widgets = <Widget>[
       if (!searching) _SummaryCard(view: v, streak: streak),
+      if (!searching &&
+          v.day == today &&
+          ref.watch(homeListProvider).value == HomeListState.absent)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+          child: OutlinedButton.icon(
+            onPressed: offerHomeList,
+            icon: const Icon(Icons.add_to_home_screen_rounded),
+            label: const Text('Put this list on your home screen'),
+          ),
+        ),
       if (v.isEmpty)
         EmptyState(
           icon: Icons.event_available_outlined,

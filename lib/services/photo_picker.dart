@@ -56,20 +56,21 @@ Future<String?> lostImagePickerPhoto() async {
 }
 
 /// Logs a photo whose pick outlived the app, for the habit and day it was
-/// taken for, the same way a returned pick is logged. Never throws.
-Future<void> recoverLostPhoto(
+/// taken for, the same way a returned pick is logged. Returns whether a pick
+/// had outlived the app. Never throws.
+Future<bool> recoverLostPhoto(
   SharedPreferences prefs, {
   required Future<String?> Function() lostPhoto,
   required HabitRepository repo,
   required HabitActions actions,
 }) async {
   final pending = prefs.getString(_pendingKey);
-  if (pending == null) return;
+  if (pending == null) return false;
   try {
     final path = await lostPhoto();
     final at = pending.lastIndexOf('@');
     final day = DayKey.tryParse(pending.substring(at + 1));
-    if (path == null || at < 1 || day == null) return;
+    if (path == null || at < 1 || day == null) return true;
     final id = pending.substring(0, at);
     final habit = (await repo.habits()).where((h) => h.id == id).firstOrNull;
     if (habit != null) await actions.logPhoto(habit, day, path);
@@ -78,6 +79,7 @@ Future<void> recoverLostPhoto(
   } finally {
     await prefs.remove(_pendingKey);
   }
+  return true;
 }
 
 final photoPickerProvider = Provider<PhotoPicker>(

@@ -11,6 +11,7 @@ A habit tracker for Android. It works offline, keeps its data on your phone, and
 ## What it does
 
 - **Today.** Every habit planned for the day, grouped as *To do*, *Staying clear* and *Done*, with a week strip to look back or fill in a missed day. Ticking, typing a number, adding a note or taking a photo takes one tap and one sheet.
+- **Today on your home screen** (Android 12 and newer). A list of today's habits on the phone's home screen: one tap ticks a yes/no habit without opening the app, and a number, journal or photo line opens only its box or the camera. The habits you stay clear of are one line that says how many there are, never which. With App Lock on, the list shows how many are left and no names. The button for it is on *Today*.
 - **Four kinds of entry.** Tick, number (with a goal and a unit), note, photo.
 - **Habits you stay clear of.** Each day starts on track and you only log a slip. A habit can switch to *confirm* mode if you would rather tick it each day. A day with nothing logged and the app never opened does not count as clean.
 - **Streaks you can trust.** A day keeps the streak when at least a set share of its planned habits are done (60% by default; change it in Settings). Days with nothing planned are skipped. Today never breaks a streak while it is still open.
@@ -33,15 +34,16 @@ flutter analyze
 flutter test                      # unit and widget tests, including every screen at double text size
 ```
 
-On-device tests (a real phone or emulator, no mocks) live in `integration_test/`:
+On-device tests (no mocks) live in `integration_test/`. **Run them on an emulator, never on a phone that holds your habits:** `flutter test` removes an app when it finishes, and from a fresh checkout that can be the real one, with all its data. `--no-uninstall` stops that.
 
 ```bash
-adb shell pm grant com.dailytracker.daily_tracker.debug android.permission.POST_NOTIFICATIONS
-flutter test integration_test/reminders_test.dart -d <device id>
-flutter test integration_test/notification_action_test.dart -d <device id>
+adb -s <emulator id> shell pm grant com.dailytracker.daily_tracker.debug android.permission.POST_NOTIFICATIONS
+flutter test --no-uninstall integration_test/reminders_test.dart -d <emulator id>
+flutter test --no-uninstall integration_test/notification_action_test.dart -d <emulator id>
+flutter test --no-uninstall integration_test/home_list_test.dart -d <emulator id>    # Android 12 or newer
 ```
 
-`flutter test` removes the app when it finishes, so install the debug app and grant the permission first, as above.
+Install the debug app before the first line, as above, or there is nothing to grant the permission to.
 
 ## Releases
 
@@ -81,6 +83,8 @@ lib/services   reminders, backup, Drive, updater, lock, photos
 lib/state      providers and user actions
 lib/ui         theme, shared widgets, sheets, screens
 ```
+
+The home-screen list is Kotlin (`android/app/src/main/kotlin`): it reads and writes the same database without starting Flutter, so it holds the rules for "what is on today" and "what a tick writes" a second time. `integration_test/home_list_test.dart` compares the two; run it after changing either.
 
 Statistics and reminder planning are plain Dart with no Flutter or database in them, and carry most of the tests.
 

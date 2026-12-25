@@ -43,7 +43,7 @@ void main() {
       ..writeAsBytesSync([1, 2, 3]);
   });
 
-  Future<void> restart({required Future<String?> Function() lostPhoto}) =>
+  Future<bool> restart({required Future<String?> Function() lostPhoto}) =>
       recoverLostPhoto(
         prefs,
         lostPhoto: lostPhoto,
@@ -65,18 +65,19 @@ void main() {
       );
       await Future<void>.delayed(Duration.zero);
 
-      await restart(lostPhoto: () async => taken.path);
+      expect(await restart(lostPhoto: () async => taken.path), isTrue);
       final e = (await repo.entries()).single;
       expect((e.habitId, e.day), ('p', sun));
       expect(store.fileFor(e.photoPath!).readAsBytesSync(), [1, 2, 3]);
 
       var askedAgain = false;
-      await restart(
+      final again = await restart(
         lostPhoto: () async {
           askedAgain = true;
           return taken.path;
         },
       );
+      expect(again, isFalse);
       expect(askedAgain, isFalse, reason: 'the record is cleared once used');
     },
   );

@@ -256,14 +256,20 @@ Future<String?> showNoteSheet(
   required DayKey day,
   required DayKey today,
   String? current,
+  void Function(String text)? onLeave,
 }) {
   return showModalBottomSheet<String>(
     context: context,
     useRootNavigator: true,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (_) =>
-        _NoteSheet(habit: habit, day: day, today: today, current: current),
+    builder: (_) => _NoteSheet(
+      habit: habit,
+      day: day,
+      today: today,
+      current: current,
+      onLeave: onLeave,
+    ),
   );
 }
 
@@ -273,11 +279,15 @@ class _NoteSheet extends StatefulWidget {
     required this.day,
     required this.today,
     this.current,
+    this.onLeave,
   });
   final Habit habit;
   final DayKey day;
   final DayKey today;
   final String? current;
+
+  /// Gets what is typed but not saved when the phone puts the window away.
+  final void Function(String text)? onLeave;
 
   @override
   State<_NoteSheet> createState() => _NoteSheetState();
@@ -285,9 +295,26 @@ class _NoteSheet extends StatefulWidget {
 
 class _NoteSheetState extends State<_NoteSheet> {
   late final controller = TextEditingController(text: widget.current ?? '');
+  late String _kept = widget.current ?? '';
+  late final AppLifecycleListener _away;
+
+  @override
+  void initState() {
+    super.initState();
+    _away = AppLifecycleListener(
+      onHide: () {
+        final text = controller.text;
+        // Only "Save note" may take something away from a note that was saved.
+        final more = text.contains(widget.current ?? '');
+        if (text.trim().isEmpty || text == _kept || !more) return;
+        widget.onLeave?.call(_kept = text);
+      },
+    );
+  }
 
   @override
   void dispose() {
+    _away.dispose();
     controller.dispose();
     super.dispose();
   }
@@ -300,7 +327,10 @@ class _NoteSheetState extends State<_NoteSheet> {
         20,
         0,
         20,
-        16 + MediaQuery.viewInsetsOf(context).bottom,
+        // The keyboard, or the navigation bar while it is closed.
+        16 +
+            MediaQuery.viewInsetsOf(context).bottom +
+            MediaQuery.paddingOf(context).bottom,
       ),
       child: SingleChildScrollView(
         child: Column(
@@ -401,6 +431,68 @@ Future<PhotoChoice?> showPhotoSheet(
                   ),
                   onTap: () => Navigator.pop(ctx, PhotoChoice.remove),
                 ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// Asks which of the [habits] to stay clear of slipped. Returns the one tapped
+/// (one already in [slipped] is to be taken back) or null when dismissed.
+Future<Habit?> showSlipSheet(
+  BuildContext context, {
+  required List<Habit> habits,
+  required Set<String> slipped,
+}) {
+  return showModalBottomSheet<Habit>(
+    context: context,
+    useRootNavigator: true,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (ctx) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Which one?', style: AppType.title),
+                      Text(
+                        'One tap and this closes. Tomorrow starts fresh.',
+                        style: AppType.small.copyWith(color: ctx.colors.muted),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              for (final h in habits)
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+                  title: Text(h.name),
+                  subtitle: slipped.contains(h.id)
+                      ? const Text('Slipped today. Tap to take it back.')
+                      : null,
+                  onTap: () => Navigator.pop(ctx, h),
+                ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                  child: TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('None, close this'),
+                  ),
+                ),
+              ),
             ],
           ),
         ),
