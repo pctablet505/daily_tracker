@@ -37,11 +37,12 @@ void main() {
         ).firstMatch(manifest)?[0] ??
         '';
 
-    test('is declared and told of a new clock or time zone', () {
+    test('is declared and told of a new clock, time zone, or app update', () {
       for (final action in [
         'android.appwidget.action.APPWIDGET_UPDATE',
         'android.intent.action.TIMEZONE_CHANGED',
         'android.intent.action.TIME_SET',
+        'android.intent.action.MY_PACKAGE_REPLACED',
       ]) {
         expect(receiver, contains('"$action"'));
       }
@@ -99,12 +100,13 @@ void main() {
     expect(onNewIntent, contains('invokeMethod("open"'));
   });
 
-  test('HomeListReceiver enforces App Lock before launching HomeBoxActivity', () {
+  test('HomeListReceiver enforces App Lock and action validation before launching HomeBoxActivity', () {
     final list = File(
       'android/app/src/main/kotlin/com/dailytracker/daily_tracker/HomeList.kt',
     ).readAsStringSync();
     final receiver = list.split('class HomeListReceiver').last;
-    expect(receiver, contains('HomeDay.isLocked(context)'));
+    expect(receiver, contains('intent.action'));
+    expect(receiver, contains('HomeDay.isLocked(app)'));
   });
 
   test('only the notification permission is asked for, not exact alarms', () {

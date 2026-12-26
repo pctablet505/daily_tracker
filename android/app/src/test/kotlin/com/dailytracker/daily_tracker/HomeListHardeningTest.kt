@@ -1,5 +1,7 @@
 package com.dailytracker.daily_tracker
 
+import android.appwidget.AppWidgetManager
+import android.content.Intent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -14,6 +16,7 @@ class HomeListHardeningTest {
   @Test
   fun receiverRefusesOpenBoxWhenLocked() {
     val action = decideReceiverAction(
+      intentAction = ACTION_HOME_LIST_ROW_TAP,
       locked = true,
       habit = "journal",
       day = "2026-10-10",
@@ -26,6 +29,7 @@ class HomeListHardeningTest {
   @Test
   fun receiverRefusesTickWhenLocked() {
     val action = decideReceiverAction(
+      intentAction = ACTION_HOME_LIST_ROW_TAP,
       locked = true,
       habit = "run",
       day = "2026-10-10",
@@ -40,6 +44,7 @@ class HomeListHardeningTest {
     assertEquals(
       ReceiverAction.OpenBox("journal", "2026-10-10"),
       decideReceiverAction(
+        intentAction = ACTION_HOME_LIST_ROW_TAP,
         locked = false,
         habit = "journal",
         day = "2026-10-10",
@@ -50,6 +55,7 @@ class HomeListHardeningTest {
     assertEquals(
       ReceiverAction.Tick("run", LocalDate.of(2026, 10, 10), true),
       decideReceiverAction(
+        intentAction = ACTION_HOME_LIST_ROW_TAP,
         locked = false,
         habit = "run",
         day = "2026-10-10",
@@ -62,6 +68,7 @@ class HomeListHardeningTest {
   @Test
   fun receiverFallsBackToRedrawOnInvalidDate() {
     val action = decideReceiverAction(
+      intentAction = ACTION_HOME_LIST_ROW_TAP,
       locked = false,
       habit = "run",
       day = "not-a-date",
@@ -69,6 +76,47 @@ class HomeListHardeningTest {
       checked = true,
     )
     assertEquals(ReceiverAction.Redraw, action)
+  }
+
+  @Test
+  fun receiverIgnoresNullAndUnexpectedActions() {
+    for (badAction in listOf(null, "", "com.example.SPOOFED")) {
+      assertEquals(
+        ReceiverAction.Ignore,
+        decideReceiverAction(
+          intentAction = badAction,
+          locked = false,
+          habit = "journal",
+          day = "2026-10-10",
+          hasCheckedExtra = false,
+          checked = false,
+        ),
+      )
+    }
+  }
+
+  @Test
+  fun receiverRedrawsOnSystemAndMidnightBroadcastsEvenWithStrayExtras() {
+    val redrawActions = listOf(
+      AppWidgetManager.ACTION_APPWIDGET_UPDATE,
+      Intent.ACTION_TIMEZONE_CHANGED,
+      Intent.ACTION_TIME_CHANGED,
+      Intent.ACTION_MY_PACKAGE_REPLACED,
+      ACTION_HOME_LIST_MIDNIGHT,
+    )
+    for (broadcast in redrawActions) {
+      assertEquals(
+        ReceiverAction.Redraw,
+        decideReceiverAction(
+          intentAction = broadcast,
+          locked = false,
+          habit = "journal",
+          day = "2026-10-10",
+          hasCheckedExtra = false,
+          checked = false,
+        ),
+      )
+    }
   }
 
   // ---- Fix 2: goAsync() deferred redraw freeze race ----
@@ -409,6 +457,69 @@ class HomeListHardeningTest {
     assertEquals(
       "3 things to avoid" to "2 slips so far",
       avoidRowText(HomeDay(day, avoiding = 3, slips = 2, locked = false)),
+    )
+  }
+
+  // ---- Rework regressions (M1 same-habit re-tap during closing & finishing fallback) ----
+
+  @Test
+  fun sameHabitRetapAfterDartClosingTriggersRelaunch() {
+    val first = BoxTarget(action = null, habit = "journal", day = "2026-10-10")
+    val second = BoxTarget(action = null, habit = "weigh", day = "2026-10-10")
+    val router = HomeBoxRouter(first)
+    router.onDartReady()
+
+    // While open, a duplicate tap on the same line is ignored.
+    assertEquals(
+      NewIntentDecision.Ignore,
+      router.onNewTarget(first.copy(), locked = false),
+    )
+
+    // Once Dart announces "closing", even a re-tap on the SAME habit must relaunch.
+    router.onDartClosing()
+    assertTrue(router.closing)
+    assertEquals(
+      NewIntentDecision.Relaunch,
+      router.onNewTarget(first.copy(), locked = false),
+    )
+    assertEquals(
+      NewIntentDecision.Relaunch,
+      router.onNewTarget(second, locked = false),
+    )
+    assertEquals(
+      NewIntentDecision.CloseLocked,
+      router.onNewTarget(first.copy(), locked = true),
+    )
+  }
+
+  @Test
+  fun openResultRelaunchesWhenActivityFinishingOrDestroyed() {
+    val first = BoxTarget(action = null, habit = "weigh", day = "2026-10-10")
+    val second = BoxTarget(action = null, habit = "journal", day = "2026-10-10")
+    val third = BoxTarget(action = null, habit = "meal", day = "2026-10-10")
+    val router = HomeBoxRouter(first)
+    router.onDartReady()
+    router.onNewTarget(second, locked = false)
+
+    // Even if Dart returned true, a finishing/destroyed activity must relaunch.
+    assertEquals(
+      OpenDeliveryOutcome.Relaunch,
+      router.onOpenResult(second, accepted = true, locked = false, finishing = true),
+    )
+    assertEquals(
+      OpenDeliveryOutcome.Relaunch,
+      router.onOpenResult(second, accepted = false, locked = false, finishing = true),
+    )
+    // App Lock still wins over relaunch.
+    assertEquals(
+      OpenDeliveryOutcome.CloseLocked,
+      router.onOpenResult(second, accepted = true, locked = true, finishing = true),
+    )
+    // Stale target superseded by a newer tap stays ignored.
+    router.onNewTarget(third, locked = false)
+    assertEquals(
+      OpenDeliveryOutcome.Ignore,
+      router.onOpenResult(second, accepted = false, locked = false, finishing = true),
     )
   }
 }

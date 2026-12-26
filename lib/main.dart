@@ -69,6 +69,7 @@ Future<void> homeBox(List<String> args) async {
   final prefs = await SharedPreferences.getInstance();
   final parsedDay = args.length >= 2 ? DayKey.tryParse(args[1]) : null;
   if (await isHomeBoxLocked(prefs) || parsedDay == null) {
+    await notifyHomeBoxClosing(homeBoxChannel);
     await SystemNavigator.pop();
     return;
   }
@@ -93,6 +94,8 @@ Future<void> homeBox(List<String> args) async {
       photoStoreProvider.overrideWithValue(await openPhotoStore()),
     ],
   );
+  var initialHabitId = args[0].isEmpty ? null : args[0];
+  var initialDay = parsedDay;
   if (args.length > 2 &&
       await recoverLostPhoto(
         prefs,
@@ -100,14 +103,17 @@ Future<void> homeBox(List<String> args) async {
         repo: container.read(repositoryProvider),
         actions: container.read(actionsProvider),
       )) {
-    return close();
+    final queued = await pendingTargetAfterPhotoRecovery(homeBoxChannel);
+    if (queued == null) return close();
+    initialHabitId = queued.habitId;
+    initialDay = queued.day;
   }
   runApp(
     UncontrolledProviderScope(
       container: container,
       child: HomeBoxApp(
-        habitId: args[0].isEmpty ? null : args[0],
-        day: parsedDay,
+        habitId: initialHabitId,
+        day: initialDay,
         close: close,
       ),
     ),

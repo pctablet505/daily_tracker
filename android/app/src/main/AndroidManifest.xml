@@ -85,11 +85,13 @@
             android:name=".HomeListReceiver"
             android:enabled="@bool/home_list_supported"
             android:exported="false"
-            android:label="@string/home_list_name">
+            android:label="@string/home_list_name"
+            tools:targetApi="s">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
                 <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

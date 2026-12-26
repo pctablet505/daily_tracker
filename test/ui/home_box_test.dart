@@ -47,6 +47,7 @@ void main() {
     String? photo = '/tmp/taken.jpg',
     bool lockOn = false,
     MethodChannel channel = homeBoxChannel,
+    DateTime Function()? clock,
     Database Function(Database realDb)? wrapDb,
     SharedPreferences Function(SharedPreferences realPrefs)? wrapPrefs,
     Future<void> Function(Database db)? onClose,
@@ -78,7 +79,9 @@ void main() {
         overrides: [
           databaseProvider.overrideWithValue(db),
           sharedPrefsProvider.overrideWithValue(prefs),
-          clockProvider.overrideWithValue(() => DateTime(2026, 10, 11, 9)),
+          clockProvider.overrideWithValue(
+            clock ?? () => DateTime(2026, 10, 11, 9),
+          ),
           photoStoreProvider.overrideWithValue(NoPhotos()),
           photoPickerProvider.overrideWithValue((s, {habitId, day}) async {
             asked.add((s, habitId, day));
@@ -908,6 +911,150 @@ void main() {
       await until(tester, () => find.text('Private draft').evaluate().isNotEmpty);
       expect(find.text('Private draft'), findsOneWidget);
       expect(closed, 0);
+    },
+  );
+
+  // ---- Rework regressions (M1 closing notice, m2 todayProvider refresh, m4 photo recovery queue) ----
+
+  testWidgets(
+    'dismissing notifies native "closing" before teardown and rejects same-habit re-tap',
+    (tester) async {
+      const channel = MethodChannel('daily_tracker/home_box_test_closing');
+      final methods = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async {
+          methods.add(call.method);
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final closeStarted = Completer<void>();
+      final finishClose = Completer<void>();
+
+      await open(
+        tester,
+        habit('weigh', logType: LogType.number),
+        day: sat,
+        channel: channel,
+        onClose: (_) async {
+          if (!closeStarted.isCompleted) closeStarted.complete();
+          await finishClose.future;
+        },
+      );
+      await until(tester, () => find.text('Habit weigh').evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+      expect(methods, ['ready']);
+
+      Navigator.of(
+        tester.element(find.text('Habit weigh')),
+        rootNavigator: true,
+      ).pop();
+      await tester.pumpAndSettle();
+      await until(tester, () => closeStarted.isCompleted);
+
+      // Native MUST already have been told "closing" before close() completes so
+      // even a same-habit re-tap relaunches instead of being ignored.
+      expect(methods, ['ready', 'closing']);
+      final sameHabitAccepted = await sendPlatformOpen(tester, channel, {
+        'habit': 'weigh',
+        'day': '$sat',
+      });
+      expect(sameHabitAccepted, isFalse);
+
+      finishClose.complete();
+      await until(tester, () => closed == 1);
+    },
+  );
+
+  testWidgets(
+    '_showTarget refreshes todayProvider when an open box crosses midnight',
+    (tester) async {
+      const channel = MethodChannel('daily_tracker/home_box_test_midnight');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      var now = DateTime(2026, 10, 10, 23, 55); // Saturday
+      await open(
+        tester,
+        habit('weigh', logType: LogType.number),
+        day: sat,
+        channel: channel,
+        clock: () => now,
+      );
+      await until(
+        tester,
+        () => find
+            .text('Logging for today, 10 October')
+            .evaluate()
+            .isNotEmpty,
+      );
+      await tester.pumpAndSettle();
+
+      // Advance clock past midnight to Sunday without restarting the box.
+      now = DateTime(2026, 10, 11, 8, 0);
+      final accepted = await sendPlatformOpen(tester, channel, {
+        'habit': 'weigh',
+        'day': '$sun',
+      });
+      expect(accepted, isTrue);
+
+      await until(
+        tester,
+        () => find
+            .text('Logging for today, 11 October')
+            .evaluate()
+            .isNotEmpty,
+      );
+      expect(find.text('Logging for today, 11 October'), findsOneWidget);
+      expect(closed, 0);
+    },
+  );
+
+  test(
+    'pendingTargetAfterPhotoRecovery returns queued target without closing, or notifies closing when empty',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('daily_tracker/home_box_test_recovery');
+      final calls = <String>[];
+      Object? queuedResponse;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            calls.add(call.method);
+            if (call.method == 'ready') return queuedResponse;
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null),
+      );
+
+      // Case 1: another widget tap arrived during recoverLostPhoto.
+      queuedResponse = {'habit': 'journal', 'day': '$sat'};
+      final queued = await pendingTargetAfterPhotoRecovery(channel);
+      expect(queued, (habitId: 'journal', day: sat));
+      expect(calls, ['ready']);
+
+      // Case 2: no tap arrived during recovery -> notify "closing" before closing.
+      calls.clear();
+      queuedResponse = null;
+      final none = await pendingTargetAfterPhotoRecovery(channel);
+      expect(none, isNull);
+      expect(calls, ['ready', 'closing']);
     },
   );
 }

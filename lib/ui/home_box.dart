@@ -25,7 +25,52 @@ Future<bool> isHomeBoxLocked(SharedPreferences prefs) async {
   return Settings.read(prefs).lockOn;
 }
 
-typedef _BoxTarget = ({String? habitId, DayKey day});
+typedef HomeBoxTarget = ({String? habitId, DayKey day});
+
+HomeBoxTarget? parseHomeBoxTarget(Object? raw) {
+  if (raw is! Map<Object?, Object?>) return null;
+  final habit = raw['habit'];
+  final dayText = raw['day'];
+  if (habit is! String || dayText is! String) return null;
+  final day = DayKey.tryParse(dayText);
+  if (day == null) return null;
+  return (habitId: habit.isEmpty ? null : habit, day: day);
+}
+
+/// Queries native `HomeBoxActivity` for any target queued before Dart became
+/// ready.
+Future<HomeBoxTarget?> takeQueuedHomeBoxTarget(MethodChannel channel) async {
+  try {
+    return parseHomeBoxTarget(await channel.invokeMethod<Object?>('ready'));
+  } on MissingPluginException {
+    // Tests and platforms without the native activity channel.
+    return null;
+  }
+}
+
+/// Tells native `HomeBoxActivity` that Dart has stopped accepting targets and
+/// is tearing down, so even a re-tap on the same habit triggers a relaunch.
+Future<void> notifyHomeBoxClosing(MethodChannel channel) async {
+  try {
+    await channel.invokeMethod<void>('closing');
+  } on MissingPluginException {
+    // Tests and platforms without the native activity channel.
+  } catch (_) {
+    // Best effort; the native activity may already be detaching.
+  }
+}
+
+/// After `recoverLostPhoto` succeeds on a restarted `HomeBoxActivity`, drains
+/// any widget tap queued during recovery; if none arrived, tells native we are
+/// closing so subsequent taps relaunch cleanly.
+Future<HomeBoxTarget?> pendingTargetAfterPhotoRecovery(
+  MethodChannel channel,
+) async {
+  final queued = await takeQueuedHomeBoxTarget(channel);
+  if (queued != null) return queued;
+  await notifyHomeBoxClosing(channel);
+  return null;
+}
 
 /// What a line of the home-screen list opens: the box or the camera of one
 /// habit, or the question which habit slipped, and nothing else of the app.
@@ -120,8 +165,9 @@ class _HomeBox extends ConsumerStatefulWidget {
 }
 
 class _HomeBoxState extends ConsumerState<_HomeBox> {
-  _BoxTarget? _nextTarget;
+  HomeBoxTarget? _nextTarget;
   Future<void> _pendingSave = Future<void>.value();
+  Future<void>? _closingNotice;
   bool _acceptingTargets = true;
   bool _closing = false;
   bool _lockedOut = false;
@@ -150,14 +196,10 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
 
   Future<bool> _isLocked() => isHomeBoxLocked(ref.read(sharedPrefsProvider));
 
-  _BoxTarget? _parseTarget(Object? raw) {
-    if (raw is! Map<Object?, Object?>) return null;
-    final habit = raw['habit'];
-    final dayText = raw['day'];
-    if (habit is! String || dayText is! String) return null;
-    final day = DayKey.tryParse(dayText);
-    if (day == null) return null;
-    return (habitId: habit.isEmpty ? null : habit, day: day);
+  void _stopAcceptingTargets() {
+    if (!_acceptingTargets) return;
+    _acceptingTargets = false;
+    _closingNotice = notifyHomeBoxClosing(widget.channel);
   }
 
   void _popOpenRoutes() {
@@ -174,7 +216,7 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
   Future<Object?> _handleChannelCall(MethodCall call) async {
     if (call.method != 'open') return null;
     if (!_acceptingTargets || _closing || _lockedOut || !mounted) return false;
-    final target = _parseTarget(call.arguments);
+    final target = parseHomeBoxTarget(call.arguments);
     if (target == null) return false;
     _nextTarget = target;
     _popOpenRoutes();
@@ -187,7 +229,7 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
     widget.locked.value = true;
     if (await _isLocked()) {
       _lockedOut = true;
-      _acceptingTargets = false;
+      _stopAcceptingTargets();
       _nextTarget = null;
       widget.locked.value = true;
       _popOpenRoutes();
@@ -222,47 +264,44 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
     try {
       // Tell native we can accept onNewIntent targets, and pick up any intent
       // that arrived while the Flutter engine was still starting.
-      try {
-        final queued = _parseTarget(
-          await widget.channel.invokeMethod<Object?>('ready'),
-        );
-        if (queued != null) _nextTarget = queued;
-      } on MissingPluginException {
-        // Tests and platforms without the native activity channel.
-      }
+      final queued = await takeQueuedHomeBoxTarget(widget.channel);
+      if (queued != null) _nextTarget = queued;
 
       while (mounted) {
         await _drainPendingSaves();
         if (_lockedOut || await _isLocked()) {
           _lockedOut = true;
-          _acceptingTargets = false;
+          _stopAcceptingTargets();
           _nextTarget = null;
           widget.locked.value = true;
           break;
         }
         final target = _nextTarget;
         if (target == null) {
-          _acceptingTargets = false;
+          _stopAcceptingTargets();
           break;
         }
         _nextTarget = null;
         await _showTarget(target);
       }
     } catch (e) {
-      _acceptingTargets = false;
+      _stopAcceptingTargets();
       debugPrint('The box could not save: $e');
       if (mounted && !_lockedOut && !await _isLocked()) {
         await _say('That did not save. Try again.');
       }
     } finally {
-      _acceptingTargets = false;
+      _stopAcceptingTargets();
       await _drainPendingSaves();
+      await _closingNotice;
       _closing = true;
       await widget.close();
     }
   }
 
-  Future<void> _showTarget(_BoxTarget target) async {
+  Future<void> _showTarget(HomeBoxTarget target) async {
+    // Refresh today in case this window stayed alive across midnight or a clock change.
+    ref.read(todayProvider.notifier).refresh();
     // Reload from SQLite so edits made in the main app while this window was
     // in the background are always shown.
     ref.invalidate(ledgerProvider);
@@ -276,7 +315,7 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
     if (!mounted || _lockedOut || _nextTarget != null) return;
     if (await _isLocked()) {
       _lockedOut = true;
-      _acceptingTargets = false;
+      _stopAcceptingTargets();
       _nextTarget = null;
       widget.locked.value = true;
       return;

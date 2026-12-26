@@ -3,6 +3,7 @@ package com.dailytracker.daily_tracker
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import androidx.core.database.sqlite.transaction
 import java.math.RoundingMode
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
@@ -148,30 +149,26 @@ data class HomeDay(
         if (!isTick) return@withDatabase false
         val now = Instant.now().toString()
         val entry = arrayOf<Any>(habitId, day.toString(), now)
-        db.beginTransaction()
-        try {
-          db.execSQL("INSERT OR IGNORE INTO seen_days (day) VALUES (?)", arrayOf<Any>(day.toString()))
+        db.transaction {
+          execSQL("INSERT OR IGNORE INTO seen_days (day) VALUES (?)", arrayOf<Any>(day.toString()))
           if (done) {
-            db.execSQL(
+            execSQL(
               "INSERT INTO entries (habitId, day, state, loggedAt) VALUES (?1, ?2, 'done', ?3) " +
                 "ON CONFLICT (habitId, day) DO UPDATE SET state = 'done', loggedAt = ?3 WHERE state <> 'done'",
               entry,
             )
           } else {
-            db.execSQL(
+            execSQL(
               "DELETE FROM entries WHERE habitId = ?1 AND day = ?2 AND state = 'done' " +
                 "AND value IS NULL AND note IS NULL AND photoPath IS NULL",
               entry.copyOf(2),
             )
-            db.execSQL(
+            execSQL(
               "UPDATE entries SET state = 'partial', loggedAt = ?3 " +
                 "WHERE habitId = ?1 AND day = ?2 AND state = 'done'",
               entry,
             )
           }
-          db.setTransactionSuccessful()
-        } finally {
-          db.endTransaction()
         }
         true
       } ?: false

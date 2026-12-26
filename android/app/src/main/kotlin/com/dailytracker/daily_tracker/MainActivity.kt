@@ -60,7 +60,7 @@ class MainActivity: FlutterFragmentActivity() {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.state(this) else "unsupported",
         )
         "offerHomeList" -> {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.offer(this)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.offer(applicationContext)
           result.success(null)
         }
         else -> if (!forTests(call, result)) result.notImplemented()
@@ -71,7 +71,7 @@ class MainActivity: FlutterFragmentActivity() {
   /** Back to the home screen: the list there must be right, even if it could not be read before. */
   override fun onStop() {
     super.onStop()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.drawSoon(this)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.drawSoon(applicationContext)
   }
 
   /** Development builds only: integration_test/home_list_test.dart holds the list to the app's own rules. */
@@ -94,7 +94,7 @@ class MainActivity: FlutterFragmentActivity() {
       }
       "homeTick" -> {
         val now = ZonedDateTime.parse(call.argument<String>("now")!!)
-        HomeList.tick(this, call.argument<String>("habit")!!, day, call.argument<Boolean>("done")!!, now) {
+        HomeList.tick(applicationContext, call.argument<String>("habit")!!, day, call.argument<Boolean>("done")!!, now) {
           runOnUiThread { result.success(null) }
         }
       }

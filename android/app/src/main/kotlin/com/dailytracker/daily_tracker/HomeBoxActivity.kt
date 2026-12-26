@@ -31,7 +31,7 @@ class HomeBoxActivity : FlutterActivity() {
     router.setInitial(targetFrom(intent))
     super.onCreate(savedInstanceState)
     if (locked) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.drawSoon(this)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.drawSoon(applicationContext)
       finish()
       return
     }
@@ -51,6 +51,10 @@ class HomeBoxActivity : FlutterActivity() {
       setMethodCallHandler { call, result ->
         when (call.method) {
           "ready" -> result.success(router.onDartReady()?.toMap())
+          "closing" -> {
+            router.onDartClosing()
+            result.success(null)
+          }
           else -> result.notImplemented()
         }
       }
@@ -108,12 +112,20 @@ class HomeBoxActivity : FlutterActivity() {
   /** A line was tapped while a box was still open: route cleanly without killing the activity. */
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
-    if (isFinishing || isDestroyed || closeIfLocked()) return
+    if (closeIfLocked()) return
     val incoming = targetFrom(intent) ?: return
+    if (isFinishing || isDestroyed) {
+      relaunch(intent)
+      return
+    }
     when (router.onNewTarget(incoming, locked = HomeDay.isLocked(this))) {
       NewIntentDecision.Ignore -> return
       NewIntentDecision.CloseLocked -> {
         closeIfLocked()
+        return
+      }
+      NewIntentDecision.Relaunch -> {
+        relaunch(intent)
         return
       }
       is NewIntentDecision.DeliverNow -> {
@@ -134,14 +146,23 @@ class HomeBoxActivity : FlutterActivity() {
     }
   }
 
+  private fun relaunch(intent: Intent) {
+    if (!isFinishing) finish()
+    applicationContext.startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+  }
+
   private fun handleOpenResult(delivered: BoxTarget, intent: Intent, accepted: Boolean) {
-    when (router.onOpenResult(delivered, accepted = accepted, locked = HomeDay.isLocked(this))) {
+    when (
+      router.onOpenResult(
+        delivered,
+        accepted = accepted,
+        locked = HomeDay.isLocked(this),
+        finishing = isFinishing || isDestroyed,
+      )
+    ) {
       OpenDeliveryOutcome.Accepted, OpenDeliveryOutcome.Ignore -> return
       OpenDeliveryOutcome.CloseLocked -> closeIfLocked()
-      OpenDeliveryOutcome.Relaunch -> {
-        if (!isFinishing) finish()
-        if (!isDestroyed) startActivity(intent)
-      }
+      OpenDeliveryOutcome.Relaunch -> relaunch(intent)
     }
   }
 
@@ -155,9 +176,9 @@ class HomeBoxActivity : FlutterActivity() {
 
   private fun closeIfLocked(): Boolean {
     val locked = HomeDay.isLocked(this)
-    syncSecureWindow(locked)
+    if (!isDestroyed) syncSecureWindow(locked)
     if (locked && !isFinishing) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.drawSoon(this)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HomeList.drawSoon(applicationContext)
       finish()
     }
     return locked
@@ -204,6 +225,7 @@ internal data class BoxTarget(
 internal sealed interface NewIntentDecision {
   data object Ignore : NewIntentDecision
   data object CloseLocked : NewIntentDecision
+  data object Relaunch : NewIntentDecision
   data class DeliverNow(val target: BoxTarget) : NewIntentDecision
   data class QueueUntilReady(val target: BoxTarget) : NewIntentDecision
 }
@@ -248,6 +270,9 @@ internal class HomeBoxRouter(initial: BoxTarget? = null) {
   var dartReady: Boolean = false
     private set
 
+  var closing: Boolean = false
+    private set
+
   var pending: BoxTarget? = null
     private set
 
@@ -263,8 +288,15 @@ internal class HomeBoxRouter(initial: BoxTarget? = null) {
     return queued
   }
 
+  /** Called when Dart invokes `"closing"` on the MethodChannel and will no longer accept targets. */
+  fun onDartClosing() {
+    closing = true
+    pending = null
+  }
+
   fun onNewTarget(incoming: BoxTarget, locked: Boolean): NewIntentDecision {
     if (locked) return NewIntentDecision.CloseLocked
+    if (closing) return NewIntentDecision.Relaunch
     // A quick second tap on the same line, whose box is only just opening or already open.
     if (!left && incoming == current) return NewIntentDecision.Ignore
     current = incoming
@@ -282,10 +314,12 @@ internal class HomeBoxRouter(initial: BoxTarget? = null) {
     delivered: BoxTarget,
     accepted: Boolean,
     locked: Boolean,
+    finishing: Boolean = false,
   ): OpenDeliveryOutcome {
     if (locked) return OpenDeliveryOutcome.CloseLocked
-    if (accepted) return OpenDeliveryOutcome.Accepted
     if (delivered != current) return OpenDeliveryOutcome.Ignore
+    if (finishing) return OpenDeliveryOutcome.Relaunch
+    if (accepted) return OpenDeliveryOutcome.Accepted
     return OpenDeliveryOutcome.Relaunch
   }
 }

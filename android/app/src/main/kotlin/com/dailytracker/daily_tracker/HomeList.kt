@@ -34,6 +34,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 object HomeList {
   const val EXTRA_HABIT = "habit"
   const val EXTRA_DAY = "day"
+  const val ACTION_MIDNIGHT = ACTION_HOME_LIST_MIDNIGHT
+  const val ACTION_ROW_TAP = ACTION_HOME_LIST_ROW_TAP
 
   /** More lines than anyone has; a list too big to send would stop the app. */
   private const val MAX_ROWS = 150
@@ -73,35 +75,44 @@ object HomeList {
   }
 
   /** The home screen's own question whether to add the list, showing today's as it will look. */
-  fun offer(context: Context) = worker.execute {
-    val preview = Bundle()
-    try {
-      preview.putParcelable(
-        AppWidgetManager.EXTRA_APPWIDGET_PREVIEW,
-        // A picture only: a tap on it must not tick anything.
-        views(context, HomeDay.read(context, LocalDate.now()), live = false),
-      )
-    } catch (e: SQLiteException) {
-      Log.w("HomeList", "Offered without a picture", e)
+  fun offer(context: Context) {
+    val app = context.applicationContext
+    worker.execute {
+      val preview = Bundle()
+      try {
+        preview.putParcelable(
+          AppWidgetManager.EXTRA_APPWIDGET_PREVIEW,
+          // A picture only: a tap on it must not tick anything.
+          views(app, HomeDay.read(app, LocalDate.now()), live = false),
+        )
+      } catch (e: SQLiteException) {
+        Log.w("HomeList", "Offered without a picture", e)
+      }
+      AppWidgetManager.getInstance(app).requestPinAppWidget(provider(app), preview, null)
     }
-    AppWidgetManager.getInstance(context).requestPinAppWidget(provider(context), preview, null)
   }
 
   /** Draws the list now, then calls [done]. */
-  fun drawNow(context: Context, done: () -> Unit) = worker.execute {
-    val finishOnce = once(done)
-    try {
-      draw(context)
-    } finally {
-      redrawScheduler.onDrawn()
-      finishOnce()
+  fun drawNow(context: Context, done: () -> Unit) {
+    val app = context.applicationContext
+    worker.execute {
+      val finishOnce = once(done)
+      try {
+        draw(app)
+      } finally {
+        redrawScheduler.onDrawn()
+        finishOnce()
+      }
     }
   }
 
   /** Something wrote to the database or the settings: draws once it pauses, if the list is different. */
-  fun drawSoon(context: Context) = worker.execute {
-    afterWrites?.cancel(false)
-    afterWrites = worker.schedule({ draw(context, ifChanged = true) }, AFTER_WRITES, TimeUnit.MILLISECONDS)
+  fun drawSoon(context: Context) {
+    val app = context.applicationContext
+    worker.execute {
+      afterWrites?.cancel(false)
+      afterWrites = worker.schedule({ draw(app, ifChanged = true) }, AFTER_WRITES, TimeUnit.MILLISECONDS)
+    }
   }
 
   /**
@@ -120,26 +131,29 @@ object HomeList {
     on: Boolean,
     now: ZonedDateTime = ZonedDateTime.now(),
     done: () -> Unit,
-  ) = worker.execute {
-    val finishOnce = once(done)
-    var deferred = false
-    try {
-      val saved = HomeDay.ofTap(day, now) == day && HomeDay.setTick(context, habit, day, on)
-      val upToDate = saved && day == LocalDate.now()
-      val running = SystemClock.uptimeMillis() - Process.getStartUptimeMillis()
-      if (upToDate && running < JUST_STARTED) {
-        drawAfterTaps(context, finishOnce)
-        deferred = true
-      } else {
-        draw(context)
-      }
-    } catch (e: Exception) {
-      Log.e("HomeList", "A tap was not saved", e)
-      draw(context) // Takes the tick off again.
-    } finally {
-      if (!deferred) {
-        redrawScheduler.onDrawn()
-        finishOnce()
+  ) {
+    val app = context.applicationContext
+    worker.execute {
+      val finishOnce = once(done)
+      var deferred = false
+      try {
+        val saved = HomeDay.ofTap(day, now) == day && HomeDay.setTick(app, habit, day, on)
+        val upToDate = saved && day == LocalDate.now()
+        val running = SystemClock.uptimeMillis() - Process.getStartUptimeMillis()
+        if (upToDate && running < JUST_STARTED) {
+          drawAfterTaps(app, finishOnce)
+          deferred = true
+        } else {
+          draw(app)
+        }
+      } catch (e: Exception) {
+        Log.e("HomeList", "A tap was not saved", e)
+        draw(app) // Takes the tick off again.
+      } finally {
+        if (!deferred) {
+          redrawScheduler.onDrawn()
+          finishOnce()
+        }
       }
     }
   }
@@ -177,12 +191,17 @@ object HomeList {
    */
   private fun drawAgainAtMidnight(context: Context, today: LocalDate) {
     val midnight = today.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-    val intent = Intent(context, HomeListReceiver::class.java)
+    val intent = Intent(context, HomeListReceiver::class.java).setAction(ACTION_MIDNIGHT)
     context.getSystemService(AlarmManager::class.java).setWindow(
       AlarmManager.RTC,
       midnight,
       TEN_MINUTES,
-      PendingIntent.getBroadcast(context, 1, intent, PendingIntent.FLAG_IMMUTABLE),
+      PendingIntent.getBroadcast(
+        context,
+        1,
+        intent,
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+      ),
     )
   }
 
@@ -209,7 +228,7 @@ object HomeList {
     if (!d.locked) for (r in d.rows.take(MAX_ROWS)) rows.addItem(r.key, row(context, r, d.day))
     setRemoteAdapter(R.id.rows, rows.build())
 
-    // Says what the line is about and how the day went, never which habits: anyone can see it.
+    // Says how many habits to avoid and how many slipped, never which; hidden while App Lock is on.
     val avoidText = avoidRowText(d)
     setViewVisibility(R.id.avoid, if (avoidText == null) View.GONE else View.VISIBLE)
     if (avoidText != null) {
@@ -226,8 +245,10 @@ object HomeList {
         context,
         0,
         // Each line adds which habit it is, and the tick box whether it is now ticked.
-        Intent(context, HomeListReceiver::class.java).addFlags(Intent.FLAG_RECEIVER_FOREGROUND),
-        PendingIntent.FLAG_MUTABLE,
+        Intent(context, HomeListReceiver::class.java)
+          .setAction(ACTION_ROW_TAP)
+          .addFlags(Intent.FLAG_RECEIVER_FOREGROUND),
+        PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
       ),
     )
     setOnClickPendingIntent(
@@ -371,57 +392,83 @@ internal class TickRedrawScheduler(
 
 /** What a tap or system broadcast to [HomeListReceiver] should do. */
 internal sealed interface ReceiverAction {
+  data object Ignore : ReceiverAction
   data class OpenBox(val habit: String, val day: String) : ReceiverAction
   data class Tick(val habit: String, val day: LocalDate, val on: Boolean) : ReceiverAction
   data object Redraw : ReceiverAction
 }
 
+internal const val ACTION_HOME_LIST_MIDNIGHT = "com.dailytracker.daily_tracker.action.HOME_LIST_MIDNIGHT"
+internal const val ACTION_HOME_LIST_ROW_TAP = "com.dailytracker.daily_tracker.action.HOME_LIST_ROW_TAP"
+
+internal val HOME_LIST_REDRAW_ACTIONS = setOf(
+  AppWidgetManager.ACTION_APPWIDGET_UPDATE,
+  Intent.ACTION_TIMEZONE_CHANGED,
+  Intent.ACTION_TIME_CHANGED,
+  Intent.ACTION_MY_PACKAGE_REPLACED,
+  ACTION_HOME_LIST_MIDNIGHT,
+)
+
 internal fun decideReceiverAction(
+  intentAction: String?,
   locked: Boolean,
   habit: String?,
   day: String?,
   hasCheckedExtra: Boolean,
   checked: Boolean,
 ): ReceiverAction {
-  if (locked) return ReceiverAction.Redraw
-  if (habit != null && day != null && !hasCheckedExtra) {
-    return ReceiverAction.OpenBox(habit, day)
-  }
-  if (habit != null && day != null) {
-    val parsed = try {
-      LocalDate.parse(day)
-    } catch (_: Exception) {
-      return ReceiverAction.Redraw
+  return when (intentAction) {
+    ACTION_HOME_LIST_ROW_TAP -> {
+      if (locked) return ReceiverAction.Redraw
+      if (habit != null && day != null && !hasCheckedExtra) {
+        return ReceiverAction.OpenBox(habit, day)
+      }
+      if (habit != null && day != null) {
+        val parsed = try {
+          LocalDate.parse(day)
+        } catch (_: Exception) {
+          return ReceiverAction.Redraw
+        }
+        return ReceiverAction.Tick(habit, parsed, checked)
+      }
+      ReceiverAction.Redraw
     }
-    return ReceiverAction.Tick(habit, parsed, checked)
+    in HOME_LIST_REDRAW_ACTIONS -> ReceiverAction.Redraw
+    else -> ReceiverAction.Ignore
   }
-  return ReceiverAction.Redraw
 }
 
-/** The system (placed, resized, phone restarted, clock or time zone changed), midnight, and taps. */
+/** The system (placed, resized, phone restarted, app updated, clock or time zone changed), midnight, and taps. */
 @RequiresApi(Build.VERSION_CODES.S)
 class HomeListReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
+    val intentAction = intent.action
+    if (intentAction != HomeList.ACTION_ROW_TAP && intentAction !in HOME_LIST_REDRAW_ACTIONS) {
+      return
+    }
+    val app = context.applicationContext
     val action = decideReceiverAction(
-      locked = HomeDay.isLocked(context),
+      intentAction = intentAction,
+      locked = HomeDay.isLocked(app),
       habit = intent.getStringExtra(HomeList.EXTRA_HABIT),
       day = intent.getStringExtra(HomeList.EXTRA_DAY),
       hasCheckedExtra = intent.hasExtra(RemoteViews.EXTRA_CHECKED),
       checked = intent.getBooleanExtra(RemoteViews.EXTRA_CHECKED, false),
     )
     when (action) {
+      ReceiverAction.Ignore -> return
       is ReceiverAction.OpenBox -> {
         // Android allows this for a tap on the home screen. The lines of a list share one kind of
         // tap, and the tick boxes need theirs to arrive here.
-        context.startActivity(HomeBoxActivity.intent(context, action.habit, action.day))
+        app.startActivity(HomeBoxActivity.intent(app, action.habit, action.day))
       }
       is ReceiverAction.Tick -> {
         val done = goAsync()
-        HomeList.tick(context, action.habit, action.day, action.on, done = once(done::finish))
+        HomeList.tick(app, action.habit, action.day, action.on, done = once(done::finish))
       }
       ReceiverAction.Redraw -> {
         val done = goAsync()
-        HomeList.drawNow(context, once(done::finish))
+        HomeList.drawNow(app, once(done::finish))
       }
     }
   }
