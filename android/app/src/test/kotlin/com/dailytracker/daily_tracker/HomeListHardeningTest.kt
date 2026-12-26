@@ -260,4 +260,155 @@ class HomeListHardeningTest {
       router.onNewTarget(first, locked = true),
     )
   }
+
+  // ---- Follow-up review hardening regressions (Majors 2-3, Minor 5) ----
+
+  @Test
+  fun openResultRelaunchesWhenDartRejectsAndUnlocked() {
+    val first = BoxTarget(action = null, habit = "weigh", day = "2026-10-10")
+    val second = BoxTarget(action = null, habit = "journal", day = "2026-10-10")
+    val router = HomeBoxRouter(first)
+    router.onDartReady()
+    assertEquals(NewIntentDecision.DeliverNow(second), router.onNewTarget(second, locked = false))
+
+    assertEquals(
+      OpenDeliveryOutcome.Relaunch,
+      router.onOpenResult(second, accepted = false, locked = false),
+    )
+    assertEquals(
+      OpenDeliveryOutcome.Accepted,
+      router.onOpenResult(second, accepted = true, locked = false),
+    )
+    assertEquals(
+      OpenDeliveryOutcome.CloseLocked,
+      router.onOpenResult(second, accepted = false, locked = true),
+    )
+  }
+
+  @Test
+  fun openResultIgnoresStaleRejectionSupersededByNewerTarget() {
+    val first = BoxTarget(action = null, habit = "weigh", day = "2026-10-10")
+    val second = BoxTarget(action = null, habit = "journal", day = "2026-10-10")
+    val third = BoxTarget(action = null, habit = "meal", day = "2026-10-10")
+    val router = HomeBoxRouter(first)
+    router.onDartReady()
+    router.onNewTarget(second, locked = false)
+    router.onNewTarget(third, locked = false)
+
+    assertEquals(
+      OpenDeliveryOutcome.Ignore,
+      router.onOpenResult(second, accepted = false, locked = false),
+    )
+    assertEquals(
+      OpenDeliveryOutcome.Relaunch,
+      router.onOpenResult(third, accepted = false, locked = false),
+    )
+  }
+
+  @Test
+  fun openResultCallbackDistinguishesTrueFromFalseNullErrorAndNotImplemented() {
+    var accepted = 0
+    var rejected = 0
+    val cb = openResultCallback(
+      onAccepted = { accepted++ },
+      onRejected = { rejected++ },
+    )
+
+    cb.success(true)
+    assertEquals(1, accepted)
+    assertEquals(0, rejected)
+
+    cb.success(false)
+    cb.success(null)
+    cb.error("E", "tearing down", null)
+    cb.notImplemented()
+    assertEquals(1, accepted)
+    assertEquals(4, rejected)
+  }
+
+  @Test
+  fun deferThrowDoesNotDoubleFinishPendingResult() {
+    val scheduler = TickRedrawScheduler(
+      scheduleTask = { _, _ -> throw IllegalStateException("executor rejected") },
+      delayMs = 2000L,
+    )
+    var doneCalls = 0
+    val done: () -> Unit = { doneCalls++ }
+
+    // Mirrors HomeList.tick(): if defer() throws before deferred = true, finally calls done().
+    var deferred = false
+    try {
+      scheduler.defer(draw = {}, done = done)
+      deferred = true
+    } catch (_: IllegalStateException) {
+      // Expected
+    } finally {
+      if (!deferred) {
+        scheduler.onDrawn()
+        done()
+      }
+    }
+    assertEquals(1, doneCalls)
+  }
+
+  @Test
+  fun staleScheduledTaskAfterOnDrawnOrRescheduleIsIgnored() {
+    val tasks = mutableListOf<() -> Unit>()
+    val scheduler = TickRedrawScheduler(
+      scheduleTask = { _, task ->
+        tasks += task
+        TickRedrawScheduler.Cancellable {}
+      },
+      delayMs = 2000L,
+    )
+    val events = mutableListOf<String>()
+
+    // Case 1: onDrawn() runs before an already-dequeued task fires.
+    scheduler.defer(draw = { events += "draw1" }, done = { events += "done1" })
+    scheduler.onDrawn()
+    assertEquals(listOf("done1"), events)
+    tasks[0].invoke() // Stale task runs even though cancelled.
+    assertEquals(listOf("done1"), events)
+
+    // Case 2: a second defer() supersedes task 2; stale task 2 must not draw or finish done3.
+    events.clear()
+    scheduler.defer(draw = { events += "draw2" }, done = { events += "done2" })
+    scheduler.defer(draw = { events += "draw3" }, done = { events += "done3" })
+    assertEquals(listOf("done2"), events)
+
+    tasks[1].invoke() // Stale task 2 runs late.
+    assertEquals(listOf("done2"), events)
+
+    tasks[2].invoke() // Active task 3 runs normally.
+    assertEquals(listOf("done2", "draw3", "done3"), events)
+  }
+
+  @Test
+  fun onceGuardExecutesWrappedCallbackAtMostOnce() {
+    var count = 0
+    val guarded = once { count++ }
+    guarded()
+    guarded()
+    guarded()
+    assertEquals(1, count)
+  }
+
+  @Test
+  fun avoidRowTextIsExcludedWhenLocked() {
+    val day = LocalDate.of(2026, 10, 10)
+    assertNull(avoidRowText(HomeDay(day, avoiding = 2, slips = 1, locked = true)))
+    assertNull(avoidRowText(HomeDay(day, avoiding = 0, slips = 0, locked = false)))
+    assertEquals(
+      "1 thing to avoid" to "None so far",
+      avoidRowText(HomeDay(day, avoiding = 1, slips = 0, locked = false)),
+    )
+    assertEquals(
+      "2 things to avoid" to "1 slip so far",
+      avoidRowText(HomeDay(day, avoiding = 2, slips = 1, locked = false)),
+    )
+    assertEquals(
+      "3 things to avoid" to "2 slips so far",
+      avoidRowText(HomeDay(day, avoiding = 3, slips = 2, locked = false)),
+    )
+  }
 }

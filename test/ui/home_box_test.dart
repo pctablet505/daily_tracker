@@ -48,6 +48,7 @@ void main() {
     bool lockOn = false,
     MethodChannel channel = homeBoxChannel,
     Database Function(Database realDb)? wrapDb,
+    SharedPreferences Function(SharedPreferences realPrefs)? wrapPrefs,
     Future<void> Function(Database db)? onClose,
   }) async {
     final realDb = (await tester.runAsync(
@@ -57,7 +58,8 @@ void main() {
     final db = wrapDb == null ? realDb : wrapDb(realDb);
     repo = HabitRepository(realDb);
     SharedPreferences.setMockInitialValues(lockOn ? {'lockOn': true} : {});
-    final prefs = await SharedPreferences.getInstance();
+    final realPrefs = await SharedPreferences.getInstance();
+    final prefs = wrapPrefs == null ? realPrefs : wrapPrefs(realPrefs);
     tester.view
       ..physicalSize = const Size(1080, 2340)
       ..devicePixelRatio = 3;
@@ -670,6 +672,244 @@ void main() {
     expect(updated.value, 5);
     expect(updated.photoPath, 'pic.jpg');
   });
+
+  // ---- Follow-up review hardening regressions (Majors 1-2, Minor 4) ----
+
+  testWidgets(
+    'onNewIntent arriving during _showTarget await _isLocked() is not trampled by stale sheet',
+    (tester) async {
+      const channel = MethodChannel('daily_tracker/home_box_test_toctou');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final gate = Completer<void>();
+      final pausedInShowTarget = Completer<void>();
+      var reloadCalls = 0;
+
+      await open(
+        tester,
+        habit('weigh', logType: LogType.number),
+        extraHabits: [habit('journal', logType: LogType.note)],
+        day: sat,
+        channel: channel,
+        wrapPrefs: (realPrefs) => _GatedSharedPreferences(
+          realPrefs,
+          onReload: () {
+            reloadCalls++;
+            // Reload #1 is _run()'s loop check; reload #2 is _showTarget()'s
+            // await _isLocked() right before pushing the sheet.
+            if (reloadCalls == 2) {
+              if (!pausedInShowTarget.isCompleted) {
+                pausedInShowTarget.complete();
+              }
+              return gate.future;
+            }
+            return Future<void>.value();
+          },
+        ),
+      );
+
+      await until(tester, () => pausedInShowTarget.isCompleted);
+
+      // Deliver a new target over the channel while _showTarget is paused inside
+      // await _isLocked() — before any sheet has been pushed.
+      final accepted = await sendPlatformOpen(tester, channel, {
+        'habit': 'journal',
+        'day': '$sat',
+      });
+      expect(accepted, isTrue);
+
+      gate.complete();
+      await until(tester, () => find.text('Habit journal').evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Habit weigh'),
+        findsNothing,
+        reason: 'stale target must not push over an incoming onNewIntent target',
+      );
+      expect(closed, 0);
+
+      await tester.enterText(find.byType(TextField), 'Not trampled');
+      await tester.pump();
+      await tester.tap(find.text('Save note'));
+      await until(tester, () => closed == 1);
+      expect((await stored(tester, sat))?.note, 'Not trampled');
+    },
+  );
+
+  testWidgets(
+    'onNewIntent arriving during _run() teardown returns false so native can relaunch',
+    (tester) async {
+      const channel = MethodChannel('daily_tracker/home_box_test_teardown');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final closeStarted = Completer<void>();
+      final finishClose = Completer<void>();
+
+      await open(
+        tester,
+        habit('weigh', logType: LogType.number),
+        extraHabits: [habit('journal', logType: LogType.note)],
+        day: sat,
+        channel: channel,
+        onClose: (_) async {
+          if (!closeStarted.isCompleted) closeStarted.complete();
+          await finishClose.future;
+        },
+      );
+      await until(tester, () => find.text('Habit weigh').evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+
+      // Dismiss the sheet so _run() exits the loop and begins teardown.
+      Navigator.of(
+        tester.element(find.text('Habit weigh')),
+        rootNavigator: true,
+      ).pop();
+      await tester.pumpAndSettle();
+      await until(tester, () => closeStarted.isCompleted);
+
+      // A tap arriving during teardown must be rejected (false), never silently dropped.
+      final accepted = await sendPlatformOpen(tester, channel, {
+        'habit': 'journal',
+        'day': '$sat',
+      });
+      expect(accepted, isFalse);
+
+      finishClose.complete();
+      await until(tester, () => closed == 1);
+    },
+  );
+
+  testWidgets(
+    'onNewIntent arriving during catch error dialog (before _closing) returns false',
+    (tester) async {
+      const channel = MethodChannel('daily_tracker/home_box_test_catch');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      var failNextTransaction = false;
+      await open(
+        tester,
+        habit('weigh', logType: LogType.number),
+        extraHabits: [habit('journal', logType: LogType.note)],
+        day: sat,
+        channel: channel,
+        wrapDb: (realDb) => _GatedDatabase(
+          realDb,
+          shouldGate: () => false,
+          onStart: () {},
+          gate: Future<void>.value(),
+          onDone: () {},
+          failTransaction: () => failNextTransaction,
+        ),
+      );
+      await until(tester, () => find.text('Habit weigh').evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+
+      failNextTransaction = true;
+      await tester.tap(find.text('7'));
+      await tester.pump();
+      await tester.tap(find.text('Save 7'));
+      await until(
+        tester,
+        () => find.text('That did not save. Try again.').evaluate().isNotEmpty,
+      );
+      await tester.pumpAndSettle();
+
+      // During error-dialog teardown (_closing is still false), "open" must return false.
+      final accepted = await sendPlatformOpen(tester, channel, {
+        'habit': 'journal',
+        'day': '$sat',
+      });
+      expect(accepted, isFalse);
+
+      await tester.tap(find.text('Close'));
+      await until(tester, () => closed == 1);
+    },
+  );
+
+  testWidgets(
+    'Offstage cover engages on inactive/hidden and stays on until resume _isLocked() resolves',
+    (tester) async {
+      final gate = Completer<void>();
+      final resumeCheckStarted = Completer<void>();
+      var reloadCalls = 0;
+
+      await open(
+        tester,
+        habit('journal', logType: LogType.note),
+        day: sat,
+        logged: entry('journal', sat).copyWith(note: () => 'Private draft'),
+        wrapPrefs: (realPrefs) => _GatedSharedPreferences(
+          realPrefs,
+          onReload: () {
+            reloadCalls++;
+            // #1: _run() check, #2: _showTarget() check, #3: _recheckLock() on resume.
+            if (reloadCalls == 3) {
+              if (!resumeCheckStarted.isCompleted) {
+                resumeCheckStarted.complete();
+              }
+              return gate.future;
+            }
+            return Future<void>.value();
+          },
+        ),
+      );
+      await until(tester, () => find.text('Private draft').evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+      expect(find.text('Private draft'), findsOneWidget);
+
+      void phone(AppLifecycleState s) =>
+          tester.binding.handleAppLifecycleStateChanged(s);
+      addTearDown(() => phone(AppLifecycleState.resumed));
+
+      // Leaving immediately covers the sheet via Offstage.
+      phone(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(find.text('Private draft'), findsNothing);
+      phone(AppLifecycleState.hidden);
+      await tester.pump();
+      expect(find.text('Private draft'), findsNothing);
+
+      // Resuming keeps Offstage covered until await _isLocked() confirms unlocked.
+      phone(AppLifecycleState.inactive);
+      phone(AppLifecycleState.resumed);
+      await until(tester, () => resumeCheckStarted.isCompleted);
+      await tester.pump();
+      expect(find.text('Private draft'), findsNothing);
+
+      // Once unlocked is confirmed, the sheet becomes visible again.
+      gate.complete();
+      await until(tester, () => find.text('Private draft').evaluate().isNotEmpty);
+      expect(find.text('Private draft'), findsOneWidget);
+      expect(closed, 0);
+    },
+  );
 }
 
 final class _GatedDatabase extends Fake implements Database {
@@ -679,6 +919,7 @@ final class _GatedDatabase extends Fake implements Database {
     required this.onStart,
     required this.gate,
     required this.onDone,
+    this.failTransaction,
   });
 
   final Database _inner;
@@ -686,6 +927,7 @@ final class _GatedDatabase extends Fake implements Database {
   final VoidCallback onStart;
   final Future<void> gate;
   final VoidCallback onDone;
+  final bool Function()? failTransaction;
 
   @override
   Future<List<Map<String, Object?>>> query(
@@ -730,6 +972,9 @@ final class _GatedDatabase extends Fake implements Database {
     Future<T> Function(Transaction txn) action, {
     bool? exclusive,
   }) async {
+    if (failTransaction?.call() == true) {
+      throw StateError('disk full');
+    }
     final gated = shouldGate();
     if (gated) {
       onStart();
@@ -742,4 +987,23 @@ final class _GatedDatabase extends Fake implements Database {
 
   @override
   Future<void> close() => _inner.close();
+}
+
+final class _GatedSharedPreferences extends Fake implements SharedPreferences {
+  _GatedSharedPreferences(this._inner, {required this.onReload});
+
+  final SharedPreferences _inner;
+  final Future<void> Function() onReload;
+
+  @override
+  Future<void> reload() async {
+    await onReload();
+    await _inner.reload();
+  }
+
+  @override
+  Object? get(String key) => _inner.get(key);
+
+  @override
+  Future<bool> setBool(String key, bool value) => _inner.setBool(key, value);
 }

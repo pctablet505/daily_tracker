@@ -24,6 +24,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Today's habits on the phone's home screen (Android 12 and newer, where a list there can hold real
@@ -88,11 +89,12 @@ object HomeList {
 
   /** Draws the list now, then calls [done]. */
   fun drawNow(context: Context, done: () -> Unit) = worker.execute {
+    val finishOnce = once(done)
     try {
       draw(context)
     } finally {
       redrawScheduler.onDrawn()
-      done()
+      finishOnce()
     }
   }
 
@@ -119,13 +121,14 @@ object HomeList {
     now: ZonedDateTime = ZonedDateTime.now(),
     done: () -> Unit,
   ) = worker.execute {
+    val finishOnce = once(done)
     var deferred = false
     try {
       val saved = HomeDay.ofTap(day, now) == day && HomeDay.setTick(context, habit, day, on)
       val upToDate = saved && day == LocalDate.now()
       val running = SystemClock.uptimeMillis() - Process.getStartUptimeMillis()
       if (upToDate && running < JUST_STARTED) {
-        drawAfterTaps(context, done)
+        drawAfterTaps(context, finishOnce)
         deferred = true
       } else {
         draw(context)
@@ -136,7 +139,7 @@ object HomeList {
     } finally {
       if (!deferred) {
         redrawScheduler.onDrawn()
-        done()
+        finishOnce()
       }
     }
   }
@@ -207,16 +210,12 @@ object HomeList {
     setRemoteAdapter(R.id.rows, rows.build())
 
     // Says what the line is about and how the day went, never which habits: anyone can see it.
-    setViewVisibility(R.id.avoid, if (d.avoiding == 0 || d.locked) View.GONE else View.VISIBLE)
-    setTextViewText(R.id.avoid_what, if (d.avoiding == 1) "1 thing to avoid" else "${d.avoiding} things to avoid")
-    setTextViewText(
-      R.id.avoid_so_far,
-      when (d.slips) {
-        0 -> "None so far"
-        1 -> "1 slip so far"
-        else -> "${d.slips} slips so far"
-      },
-    )
+    val avoidText = avoidRowText(d)
+    setViewVisibility(R.id.avoid, if (avoidText == null) View.GONE else View.VISIBLE)
+    if (avoidText != null) {
+      setTextViewText(R.id.avoid_what, avoidText.first)
+      setTextViewText(R.id.avoid_so_far, avoidText.second)
+    }
 
     if (!live) return@apply
     setOnClickPendingIntent(R.id.header, openApp(context))
@@ -280,6 +279,26 @@ object HomeList {
   )
 }
 
+/** Wraps a callback (such as `BroadcastReceiver.PendingResult::finish`) so it runs at most once. */
+internal fun once(action: () -> Unit): () -> Unit {
+  val finished = AtomicBoolean(false)
+  return {
+    if (finished.compareAndSet(false, true)) action()
+  }
+}
+
+/** Text for the stay-clear summary row, or null when locked or when there is nothing to avoid. */
+internal fun avoidRowText(d: HomeDay): Pair<String, String>? {
+  if (d.locked || d.avoiding == 0) return null
+  val what = if (d.avoiding == 1) "1 thing to avoid" else "${d.avoiding} things to avoid"
+  val soFar = when (d.slips) {
+    0 -> "None so far"
+    1 -> "1 slip so far"
+    else -> "${d.slips} slips so far"
+  }
+  return what to soFar
+}
+
 /**
  * Keeps a broadcast's `goAsync()` [PendingResult] open until the deferred widget redraw actually
  * runs, so Android's cached-app freezer cannot freeze the process before the header count updates.
@@ -298,30 +317,40 @@ internal class TickRedrawScheduler(
 
   private var pendingTask: Cancellable? = null
   private var pendingDone: (() -> Unit)? = null
+  private var pendingToken: Any? = null
 
   fun defer(draw: () -> Unit, done: () -> Unit) {
     pendingTask?.cancel()
     pendingTask = null
+    pendingToken = null
     val previous = pendingDone
     pendingDone = null
     previous?.invoke()
+
+    val token = Any()
+    pendingToken = token
     pendingDone = done
     var ran = false
     var scheduled: Cancellable? = null
     try {
       scheduled = scheduleTask(delayMs) {
+        if (pendingToken !== token) return@scheduleTask
         ran = true
         if (pendingTask === scheduled) pendingTask = null
+        pendingToken = null
         try {
           draw()
         } finally {
           finishPending()
         }
       }
-      if (!ran) pendingTask = scheduled
+      if (!ran && pendingToken === token) pendingTask = scheduled
     } catch (e: Throwable) {
-      pendingTask = null
-      finishPending()
+      if (pendingToken === token) {
+        pendingTask = null
+        pendingToken = null
+        pendingDone = null
+      }
       throw e
     }
   }
@@ -329,6 +358,7 @@ internal class TickRedrawScheduler(
   fun onDrawn() {
     pendingTask?.cancel()
     pendingTask = null
+    pendingToken = null
     finishPending()
   }
 
@@ -387,11 +417,11 @@ class HomeListReceiver : BroadcastReceiver() {
       }
       is ReceiverAction.Tick -> {
         val done = goAsync()
-        HomeList.tick(context, action.habit, action.day, action.on, done = done::finish)
+        HomeList.tick(context, action.habit, action.day, action.on, done = once(done::finish))
       }
       ReceiverAction.Redraw -> {
         val done = goAsync()
-        HomeList.drawNow(context, done::finish)
+        HomeList.drawNow(context, once(done::finish))
       }
     }
   }

@@ -122,8 +122,10 @@ class _HomeBox extends ConsumerStatefulWidget {
 class _HomeBoxState extends ConsumerState<_HomeBox> {
   _BoxTarget? _nextTarget;
   Future<void> _pendingSave = Future<void>.value();
+  bool _acceptingTargets = true;
   bool _closing = false;
   bool _lockedOut = false;
+  int _lockCheckEpoch = 0;
   late final AppLifecycleListener _lifecycle;
 
   @override
@@ -132,6 +134,8 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
     _nextTarget = (habitId: widget.habitId, day: widget.day);
     widget.channel.setMethodCallHandler(_handleChannelCall);
     _lifecycle = AppLifecycleListener(
+      onInactive: _coverWhileUnverified,
+      onHide: _coverWhileUnverified,
       onResume: () => unawaited(_recheckLock()),
     );
     WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_run()));
@@ -161,9 +165,15 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
     Navigator.of(context, rootNavigator: true).popUntil((r) => r.isFirst);
   }
 
+  void _coverWhileUnverified() {
+    if (_closing || _lockedOut || !mounted) return;
+    _lockCheckEpoch++;
+    widget.locked.value = true;
+  }
+
   Future<Object?> _handleChannelCall(MethodCall call) async {
     if (call.method != 'open') return null;
-    if (_closing || _lockedOut || !mounted) return false;
+    if (!_acceptingTargets || _closing || _lockedOut || !mounted) return false;
     final target = _parseTarget(call.arguments);
     if (target == null) return false;
     _nextTarget = target;
@@ -173,11 +183,19 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
 
   Future<void> _recheckLock() async {
     if (_closing || _lockedOut || !mounted) return;
+    final epoch = ++_lockCheckEpoch;
+    widget.locked.value = true;
     if (await _isLocked()) {
       _lockedOut = true;
+      _acceptingTargets = false;
       _nextTarget = null;
       widget.locked.value = true;
       _popOpenRoutes();
+    } else if (mounted &&
+        !_closing &&
+        !_lockedOut &&
+        _lockCheckEpoch == epoch) {
+      widget.locked.value = false;
     }
   }
 
@@ -217,21 +235,27 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
         await _drainPendingSaves();
         if (_lockedOut || await _isLocked()) {
           _lockedOut = true;
+          _acceptingTargets = false;
           _nextTarget = null;
           widget.locked.value = true;
           break;
         }
         final target = _nextTarget;
-        if (target == null) break;
+        if (target == null) {
+          _acceptingTargets = false;
+          break;
+        }
         _nextTarget = null;
         await _showTarget(target);
       }
     } catch (e) {
+      _acceptingTargets = false;
       debugPrint('The box could not save: $e');
       if (mounted && !_lockedOut && !await _isLocked()) {
         await _say('That did not save. Try again.');
       }
     } finally {
+      _acceptingTargets = false;
       await _drainPendingSaves();
       _closing = true;
       await widget.close();
@@ -252,8 +276,12 @@ class _HomeBoxState extends ConsumerState<_HomeBox> {
     if (!mounted || _lockedOut || _nextTarget != null) return;
     if (await _isLocked()) {
       _lockedOut = true;
+      _acceptingTargets = false;
+      _nextTarget = null;
+      widget.locked.value = true;
       return;
     }
+    if (!mounted || _lockedOut || _nextTarget != null) return;
     if (target.habitId == null) return await _slip(view.stayClear, target.day);
     final row = [
       ...view.toDo,

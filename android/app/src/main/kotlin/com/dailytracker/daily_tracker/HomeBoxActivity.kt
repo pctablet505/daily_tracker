@@ -58,6 +58,7 @@ class HomeBoxActivity : FlutterActivity() {
   }
 
   override fun onStart() {
+    syncSecureWindow(HomeDay.isLocked(this))
     super.onStart()
     closeIfLocked()
   }
@@ -117,10 +118,29 @@ class HomeBoxActivity : FlutterActivity() {
       }
       is NewIntentDecision.DeliverNow -> {
         setIntent(intent)
-        channel?.invokeMethod("open", incoming.toMap())
+        val ch = channel
+        if (ch == null) {
+          handleOpenResult(incoming, intent, accepted = false)
+          return
+        }
+        ch.invokeMethod("open", incoming.toMap(), openResultCallback(
+          onAccepted = { handleOpenResult(incoming, intent, accepted = true) },
+          onRejected = { handleOpenResult(incoming, intent, accepted = false) },
+        ))
       }
       is NewIntentDecision.QueueUntilReady -> {
         setIntent(intent)
+      }
+    }
+  }
+
+  private fun handleOpenResult(delivered: BoxTarget, intent: Intent, accepted: Boolean) {
+    when (router.onOpenResult(delivered, accepted = accepted, locked = HomeDay.isLocked(this))) {
+      OpenDeliveryOutcome.Accepted, OpenDeliveryOutcome.Ignore -> return
+      OpenDeliveryOutcome.CloseLocked -> closeIfLocked()
+      OpenDeliveryOutcome.Relaunch -> {
+        if (!isFinishing) finish()
+        if (!isDestroyed) startActivity(intent)
       }
     }
   }
@@ -188,6 +208,32 @@ internal sealed interface NewIntentDecision {
   data class QueueUntilReady(val target: BoxTarget) : NewIntentDecision
 }
 
+/** What [HomeBoxRouter.onOpenResult] asks [HomeBoxActivity] to do after `"open"` finishes. */
+internal enum class OpenDeliveryOutcome {
+  Accepted,
+  Relaunch,
+  CloseLocked,
+  Ignore,
+}
+
+/** Translates Dart's MethodChannel response for `"open"` into accepted vs rejected callbacks. */
+internal fun openResultCallback(
+  onAccepted: () -> Unit = {},
+  onRejected: () -> Unit,
+): MethodChannel.Result = object : MethodChannel.Result {
+  override fun success(result: Any?) {
+    if (result == true) onAccepted() else onRejected()
+  }
+
+  override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+    onRejected()
+  }
+
+  override fun notImplemented() {
+    onRejected()
+  }
+}
+
 /**
  * Coordinates duplicate-tap suppression, lock checks, and MethodChannel delivery/queuing for
  * [HomeBoxActivity.onNewIntent] without tearing down and restarting the activity.
@@ -230,5 +276,16 @@ internal class HomeBoxRouter(initial: BoxTarget? = null) {
       pending = incoming
       NewIntentDecision.QueueUntilReady(incoming)
     }
+  }
+
+  fun onOpenResult(
+    delivered: BoxTarget,
+    accepted: Boolean,
+    locked: Boolean,
+  ): OpenDeliveryOutcome {
+    if (locked) return OpenDeliveryOutcome.CloseLocked
+    if (accepted) return OpenDeliveryOutcome.Accepted
+    if (delivered != current) return OpenDeliveryOutcome.Ignore
+    return OpenDeliveryOutcome.Relaunch
   }
 }
